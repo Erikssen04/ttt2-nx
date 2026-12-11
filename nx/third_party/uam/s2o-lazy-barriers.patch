@@ -1,0 +1,415 @@
+diff -ruN uam-src/mesa-imported/codegen/nv50_ir.cpp uam-src-s2o/mesa-imported/codegen/nv50_ir.cpp
+--- uam-src/mesa-imported/codegen/nv50_ir.cpp	2026-11-09 16:53:47.409983100 +0100
++++ uam-src-s2o/mesa-imported/codegen/nv50_ir.cpp	2026-11-24 11:32:00.855580700 +0100
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ /*
+  * Copyright 2011 Christoph Bumiller
+  *
+@@ -1285,6 +1286,7 @@
+    prog->getTarget()->runLegalizePass(prog, nv50_ir::CG_STAGE_POST_RA);
+ 
+    prog->optimizePostRA(info->optLevel);
++   if (getenv("UAM_PRINT_IR")) prog->print(); // irdump
+ 
+    if (!prog->emitBinary(info)) {
+       ret = -5;
+diff -ruN uam-src/mesa-imported/codegen/nv50_ir_emit_gm107.cpp uam-src-s2o/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
+--- uam-src/mesa-imported/codegen/nv50_ir_emit_gm107.cpp	2026-11-09 16:53:47.424145100 +0100
++++ uam-src-s2o/mesa-imported/codegen/nv50_ir_emit_gm107.cpp	2026-11-24 12:06:48.590818100 +0100
+@@ -25,9 +25,19 @@
+ #include "codegen/nv50_ir_target_gm107.h"
+ 
+ //#define GM107_DEBUG_SCHED_DATA
++#include <cstdlib>
++#include <vector>
++#include <algorithm>
+ 
+ // wwhd: A/B switch for patch 7 (uam_api.h, uam::set_dual_issue); off = the patch's behaviour
+ bool uam_dual_issue = false;
++// ttt2-nx S2-O: lazy dependency barriers across blocks (UAM_LAZY_BARRIERS=1). Off = upstream: wait on all six
++// barriers on entry to every block with predecessors.
++static bool uam_lazy_barriers() {
++   static int v = -1;
++   if (v < 0) { const char *e = getenv("UAM_LAZY_BARRIERS"); v = (e && e[0] == '1') ? 1 : 0; }
++   return v == 1;
++}
+ 
+ namespace nv50_ir {
+ 
+@@ -3843,6 +3853,7 @@
+    const TargetGM107 *targ;
+    bool visit(Function *);
+    bool visit(BasicBlock *);
++   bool visitImpl(BasicBlock *);
+ 
+    void commitInsn(const Instruction *, int);
+    int calcDelay(const Instruction *, int) const;
+@@ -3880,11 +3891,37 @@
+       Instruction *defi;
+    };
+ 
+-   bool insertBarriers(BasicBlock *);
++   // S2-O: a barrier set in an earlier block whose hazard (first use / first overwrite) has not been reached yet.
++   struct PendBar {
++      Instruction *insn; // the variable-latency instruction that set it
++      bool wr;           // write barrier (RaW/WaW on its defs) or read barrier (WaR on its sources)
++   };
++   std::vector<std::vector<PendBar> > outPending; // per block id, at its exit
++   std::vector<char> visitedBB;
++
++   // S2-O verifier (UAM_VERIFY_BARRIERS=1): independent of the allocation above. Walks the blocks in the same
++   // order with the final control codes, keeps every variable-latency instruction in flight with the registers
++   // it will write (cleared by a wait on its write barrier) and the ones it has yet to read (cleared by a wait
++   // on its read or write barrier), and counts instructions that touch them before the wait.
++   struct VEnt {
++      const Instruction *insn;
++      int wr, rd;
++      std::vector<int> defs, srcs;
++   };
++   std::vector<std::vector<VEnt> > vOut;
++   void verifyBB(BasicBlock *bb);
++   static void regUnits(const Value *v, std::vector<int> &u);
++public:
++   int vViolations = 0, vChecked = 0;
++private:
++
++   bool insertBarriers(BasicBlock *, const std::vector<PendBar> *in, std::vector<PendBar> *out);
+ 
+    bool doesInsnWriteTo(const Instruction *insn, const Value *val) const;
+    Instruction *findFirstUse(const Instruction *) const;
+    Instruction *findFirstDef(const Instruction *) const;
++   Instruction *findFirstUseFrom(const Instruction *bari, Instruction *from) const;
++   Instruction *findFirstDefFrom(const Instruction *bari, Instruction *from) const;
+ 
+    bool needRdDepBar(const Instruction *) const;
+    bool needWrDepBar(const Instruction *) const;
+@@ -4309,6 +4346,143 @@
+    return NULL;
+ }
+ 
++void
++SchedDataCalculatorGM107::regUnits(const Value *v, std::vector<int> &u)
++{
++   if (!v)
++      return;
++   if (v->reg.file == FILE_GPR) {
++      if (v->reg.data.id == 255)
++         return; // RZ
++      const int n = v->reg.size >= 4 ? v->reg.size / 4 : 1;
++      for (int r = 0; r < n; ++r)
++         u.push_back(v->reg.data.id + r);
++   } else if (v->reg.file == FILE_PREDICATE) {
++      if (v->reg.data.id == 7)
++         return; // PT
++      u.push_back(1000 + v->reg.data.id);
++   } else if (v->reg.file == FILE_FLAGS) {
++      u.push_back(2000 + v->reg.data.id);
++   }
++}
++
++void
++SchedDataCalculatorGM107::verifyBB(BasicBlock *bb)
++{
++   std::vector<VEnt> st;
++   for (Graph::EdgeIterator ei = bb->cfg.incident(); !ei.end(); ei.next()) {
++      if (ei.getType() == Graph::Edge::BACK)
++         continue; // loop headers: upstream's (and S2-O's) wait on all six at entry is checked below
++      BasicBlock *p = BasicBlock::get(ei.getNode());
++      const std::vector<VEnt> &po = vOut.at(p->getId());
++      for (size_t k = 0; k < po.size(); ++k) {
++         size_t j = 0;
++         while (j < st.size() && st[j].insn != po[k].insn)
++            ++j;
++         if (j == st.size()) {
++            st.push_back(po[k]);
++            continue;
++         }
++         // the same instruction along two paths: what is still in flight on either
++         for (size_t a = 0; a < po[k].defs.size(); ++a)
++            if (std::find(st[j].defs.begin(), st[j].defs.end(), po[k].defs[a]) == st[j].defs.end())
++               st[j].defs.push_back(po[k].defs[a]);
++         for (size_t a = 0; a < po[k].srcs.size(); ++a)
++            if (std::find(st[j].srcs.begin(), st[j].srcs.end(), po[k].srcs[a]) == st[j].srcs.end())
++               st[j].srcs.push_back(po[k].srcs[a]);
++      }
++   }
++   for (Instruction *insn = bb->getEntry(); insn; insn = insn->next) {
++      const int wt = getWtDepBar(insn);
++      for (size_t k = 0; k < st.size();) {
++         VEnt &e = st[k];
++         if (e.wr < 6 && (wt & (1 << e.wr)))
++            e.defs.clear(), e.srcs.clear();
++         if (e.rd < 6 && (wt & (1 << e.rd)))
++            e.srcs.clear();
++         if (e.defs.empty() && e.srcs.empty()) {
++            st.erase(st.begin() + k);
++            continue;
++         }
++         ++k;
++      }
++      std::vector<int> rd, wrr;
++      for (int s = 0; insn->srcExists(s); ++s)
++         regUnits(insn->getSrc(s), rd); // (indirect addresses are sources of their own)
++      if (insn->getPredicate())
++         regUnits(insn->getPredicate(), rd);
++      for (int d = 0; insn->defExists(d); ++d)
++         regUnits(insn->getDef(d), wrr);
++      ++vChecked;
++      bool bad = false;
++      for (size_t k = 0; k < st.size() && !bad; ++k) {
++         const VEnt &e = st[k];
++         for (size_t a = 0; a < e.defs.size() && !bad; ++a) {
++            for (size_t b = 0; b < rd.size() && !bad; ++b)
++               bad = rd[b] == e.defs[a];
++            for (size_t b = 0; b < wrr.size() && !bad; ++b)
++               bad = wrr[b] == e.defs[a];
++         }
++         for (size_t a = 0; a < e.srcs.size() && !bad; ++a)
++            for (size_t b = 0; b < wrr.size() && !bad; ++b)
++               bad = wrr[b] == e.srcs[a];
++      }
++      if (bad) {
++         ++vViolations;
++         if (vViolations <= 5) {
++            fprintf(stderr, "BARRIER VIOLATION BB:%i insn serial %d op %d\n", bb->getId(), insn->serial,
++                    (int)insn->op);
++         }
++      }
++      const int w = getWrDepBar(insn), r = getRdDepBar(insn);
++      if (w < 6 || r < 6) {
++         VEnt e;
++         e.insn = insn;
++         e.wr = w < 6 ? w : 7;
++         e.rd = r < 6 ? r : 7;
++         if (w < 6)
++            e.defs = wrr;
++         // what it reads late: protected by its read barrier, or by its write barrier if it has no read one
++         for (size_t b = 0; b < rd.size(); ++b)
++            if (rd[b] < 1000) // GPRs only, as needRdDepBar
++               e.srcs.push_back(rd[b]);
++         if (!e.defs.empty() || !e.srcs.empty())
++            st.push_back(e);
++      }
++   }
++   vOut.at(bb->getId()) = st;
++}
++
++// S2-O: the same searches for a barrier set in an earlier block, from the first instruction of this one.
++Instruction *
++SchedDataCalculatorGM107::findFirstUseFrom(const Instruction *bari, Instruction *from) const
++{
++   if (!bari->defExists(0))
++      return NULL;
++   for (Instruction *insn = from; insn != NULL; insn = insn->next) {
++      for (int s = 0; insn->srcExists(s); ++s)
++         if (doesInsnWriteTo(bari, insn->getSrc(s)))
++            return insn;
++      for (int d = 0; insn->defExists(d); ++d)
++         if (doesInsnWriteTo(bari, insn->getDef(d)))
++            return insn;
++   }
++   return NULL;
++}
++
++Instruction *
++SchedDataCalculatorGM107::findFirstDefFrom(const Instruction *bari, Instruction *from) const
++{
++   if (!bari->srcExists(0))
++      return NULL;
++   for (Instruction *insn = from; insn != NULL; insn = insn->next) {
++      for (int s = 0; bari->srcExists(s); ++s)
++         if (doesInsnWriteTo(insn, bari->getSrc(s)))
++            return insn;
++   }
++   return NULL;
++}
++
+ // Dependency barriers:
+ // This pass is a bit ugly and could probably be improved by performing a
+ // better allocation.
+@@ -4316,14 +4490,38 @@
+ // The main idea is to avoid WaR and RaW hazards by emitting read/write
+ // dependency barriers using the control codes.
+ bool
+-SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb)
++SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb, const std::vector<PendBar> *in,
++                                         std::vector<PendBar> *out)
+ {
+    std::list<LiveBarUse> live_uses;
+    std::list<LiveBarDef> live_defs;
+    Instruction *insn, *next;
+    BitSet bars(6, 1);
++   BitSet in_bars(6, 1);
+    int bar_id;
+ 
++   // S2-O: barriers still pending from the predecessors. Each one is waited on by its first hazard in this
++   // block (as for a barrier set here) or passed on to the successors. Their ids stay taken, so new barriers
++   // prefer other ids; sharing one (all six taken: id 5, as upstream) only makes a wait wait for more.
++   if (in && !getenv("UAM_LAZY_BREAK")) { // (UAM_LAZY_BREAK: mutation test for the verifier only)
++      for (size_t k = 0; k < in->size(); ++k) {
++         const PendBar &p = (*in)[k];
++         const int id = p.wr ? getWrDepBar(p.insn) : getRdDepBar(p.insn);
++         if (id >= 6)
++            continue;
++         bars.set(id);
++         in_bars.set(id);
++         Instruction *h = p.wr ? findFirstUseFrom(p.insn, bb->getEntry())
++                               : findFirstDefFrom(p.insn, bb->getEntry());
++         if (h && p.wr)
++            live_uses.push_back(LiveBarUse(p.insn, h));
++         else if (h)
++            live_defs.push_back(LiveBarDef(p.insn, h));
++         else if (out)
++            out->push_back(p);
++      }
++   }
++
+    for (insn = bb->getEntry(); insn != NULL; insn = next) {
+       Instruction *usei = NULL, *defi = NULL;
+       bool need_wr_bar, need_rd_bar;
+@@ -4374,6 +4572,10 @@
+          emitWrDepBar(insn, bar_id);
+          if (usei)
+             live_uses.push_back(LiveBarUse(insn, usei));
++         else if (out) {
++            PendBar p = { insn, true };
++            out->push_back(p);
++         }
+       }
+ 
+       if (need_rd_bar) {
+@@ -4393,11 +4595,30 @@
+          emitRdDepBar(insn, bar_id);
+          if (defi)
+             live_defs.push_back(LiveBarDef(insn, defi));
++         else if (out) {
++            PendBar p = { insn, false };
++            out->push_back(p);
++         }
++      }
++
++      // S2-O: a call may touch any register; wait for everything pending before it.
++      if (in && (insn->op == OP_CALL || insn->op == OP_RET)) {
++         for (int b = 0; b < 6; b++)
++            if (bars.test(b) || in_bars.test(b))
++               emitWtDepBar(insn, b);
++         live_uses.clear();
++         live_defs.clear();
++         if (out)
++            out->clear();
+       }
+    }
+ 
+    // Remove unnecessary barrier waits.
+    BitSet alive_bars(6, 1);
++   if (in) // S2-O: set in a predecessor, still meaningful here
++      for (int b = 0; b < 6; b++)
++         if (in_bars.test(b))
++            alive_bars.set(b);
+    for (insn = bb->getEntry(); insn != NULL; insn = next) {
+       int wr, rd, wt;
+ 
+@@ -4436,12 +4657,26 @@
+    scoreBoards.resize(func->cfg.getSize());
+    for (size_t i = 0; i < scoreBoards.size(); ++i)
+       scoreBoards[i].wipe();
++   outPending.assign(func->cfg.getSize(), std::vector<PendBar>());
++   visitedBB.assign(func->cfg.getSize(), 0);
++   vOut.assign(func->cfg.getSize(), std::vector<VEnt>());
+    return true;
+ }
+ 
+ bool
+ SchedDataCalculatorGM107::visit(BasicBlock *bb)
+ {
++   const bool r = visitImpl(bb);
++   static int verify = -1;
++   if (verify < 0) { const char *e = getenv("UAM_VERIFY_BARRIERS"); verify = (e && e[0] == '1') ? 1 : 0; }
++   if (verify)
++      verifyBB(bb);
++   return r;
++}
++
++bool
++SchedDataCalculatorGM107::visitImpl(BasicBlock *bb)
++{
+    Instruction *insn, *next = NULL;
+    int cycle = 0;
+ 
+@@ -4453,9 +4688,44 @@
+    if (!debug_get_bool_option("NV50_PROG_SCHED", true))
+       return true;
+ 
++   // S2-O: with lazy barriers, a block whose predecessors were all visited through forward edges inherits
++   // what they left pending instead of waiting on every barrier at its entry. Loop headers (back edges) and
++   // anything unexpected keep upstream's wait on all six.
++   const bool lazy = uam_lazy_barriers();
++   bool inherit = lazy && bb->cfg.incidentCount() > 0;
++   std::vector<PendBar> in;
++   if (lazy) {
++      for (Graph::EdgeIterator ei = bb->cfg.incident(); !ei.end(); ei.next()) {
++         BasicBlock *p = BasicBlock::get(ei.getNode());
++         if (ei.getType() == Graph::Edge::BACK || visitedBB.at(p->getId()) != 1) {
++            inherit = false;
++            break;
++         }
++         const std::vector<PendBar> &po = outPending.at(p->getId());
++         for (size_t k = 0; k < po.size(); ++k) {
++            bool dup = false;
++            for (size_t j = 0; j < in.size() && !dup; ++j)
++               dup = in[j].insn == po[k].insn && in[j].wr == po[k].wr;
++            if (!dup)
++               in.push_back(po[k]);
++         }
++      }
++      if (!inherit)
++         in.clear();
++   }
++
+    // Insert read/write dependency barriers for instructions which don't
+    // operate at a fixed latency.
+-   insertBarriers(bb);
++   if (lazy) {
++      std::vector<PendBar> &out = outPending.at(bb->getId());
++      out.clear();
++      insertBarriers(bb, &in, &out);
++      // An empty block that could not inherit (loop header) has nowhere to put the wait on all six:
++      // mark it so that its successors wait on all six instead (2 = poisoned).
++      visitedBB.at(bb->getId()) = (!inherit && bb->cfg.incidentCount() > 0 && !bb->getEntry()) ? 2 : 1;
++   } else {
++      insertBarriers(bb, NULL, NULL);
++   }
+ 
+    score = &scoreBoards.at(bb->getId());
+ 
+@@ -4479,7 +4749,7 @@
+    // it seems like that waiting on a barrier which has already been consumed
+    // doesn't add any additional cost, it's just not elegant!
+    Instruction *start = bb->getEntry();
+-   if (start && bb->cfg.incidentCount() > 0) {
++   if (start && bb->cfg.incidentCount() > 0 && !inherit) {
+       for (int b = 0; b < 6; b++)
+          emitWtDepBar(start, b);
+    }
+@@ -4567,6 +4837,8 @@
+    SchedDataCalculatorGM107 sched(targGM107);
+    CodeEmitter::prepareEmission(func);
+    sched.run(func, true, true);
++   if (getenv("UAM_VERIFY_BARRIERS"))
++      fprintf(stderr, "barrier check: %d instructions, %d violations\n", sched.vChecked, sched.vViolations);
+ }
+ 
+ static inline uint32_t sizeToBundlesGM107(uint32_t size)
+diff -ruN uam-src/mesa-imported/codegen/nv50_ir_util.h uam-src-s2o/mesa-imported/codegen/nv50_ir_util.h
+--- uam-src/mesa-imported/codegen/nv50_ir_util.h	2026-11-09 16:53:47.464113700 +0100
++++ uam-src-s2o/mesa-imported/codegen/nv50_ir_util.h	2026-11-24 11:32:00.916411600 +0100
+@@ -40,7 +40,7 @@
+ // SwitchWakerHD patch 3: errors reach the log callback in release builds too (debug_printf is DEBUG-only)
+ #define ERROR(args...) _debug_printf("ERROR: " args)
+ #define WARN(args...) debug_printf("WARNING: " args)
+-#define INFO(args...) debug_printf(args)
++#define INFO(args...) _debug_printf(args)
+ 
+ #define INFO_DBG(m, f, args...)          \
+    do {                                  \

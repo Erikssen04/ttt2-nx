@@ -1,0 +1,28 @@
+# Build output and caches
+/local/
+/build*/
+!/builder/
+/generated/
+__pycache__/
+*.pyc
+
+# The game and anything made from it never go into the repository:
+# your extracted game, the recompiled code, the .nro, shaders and movies.
+/game/
+*.wua
+*.wud
+*.wux
+*.rpx
+*.rpl
+*.rpx.*
+*.bin
+*.hevc
+*.nro
+*.nacp
+*.elf
+*.dkc
+*.dksh
+/captures/
+
+# The audited, game-free shader manifest (render states only, 0 bytes of the game)
+!nx/release/manifest.bin

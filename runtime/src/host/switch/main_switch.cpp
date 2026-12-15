@@ -54,6 +54,8 @@ namespace cafe::os {
 void init_heaps(uint32_t mem2_begin);
 int run_main_thread(uint32_t entry, uint32_t argc, uint32_t argv,
                     uint32_t stack_size, uint32_t sda_base, uint32_t sda2_base);
+void set_system_language(uint32_t language);
+void set_player_name(const char *name);
 } // namespace cafe::os
 
 namespace {
@@ -81,6 +83,7 @@ void open_log() {
   std::fprintf(stderr,
                "\n==================== NEW SESSION %s ====================\n",
                when);
+  std::fflush(stderr);
   // G185a: flush buffered log every 5 s without fsync() every 2 s (periodic
   // fsync() stalls Switch SD/FAT32 reads and _flockfile(stderr) for 50-500 ms).
   // Set TTT2_NX_LOG_FSYNC=1 to restore 2 s fsync if debugging hard hangs.
@@ -123,6 +126,7 @@ constexpr const char *kSettingsPath = "sdmc:/switch/ttt2-nx/settings.ini";
 struct GameKey {
   const char *key, *env;
   bool on_off; // on/off (also yes/no, true/false, 1/0) -> 1/0
+  bool keep_case = false;
 };
 constexpr GameKey kGameKeys[] = {
     {"Resolution", "TTT2_NX_RES", false},     {"Shadows", "TTT2_NX_SHADOWS", false},
@@ -130,8 +134,13 @@ constexpr GameKey kGameKeys[] = {
     {"DepthOfField", "TTT2_NX_DOF", true},    {"LightShafts", "TTT2_NX_SHAFTS", true},
     {"HeatHaze", "TTT2_NX_HAZE", true},       {"Weather", "TTT2_NX_WEATHER", true},
     {"PerformanceHUD", "TTT2_NX_HUD", true},  {"SelectScreenWelcome", "TTT2_NX_SELECT_WELCOME", true},
+    {"StartupGoodMorning", "TTT2_NX_STARTUP_GOOD_MORNING", true},
     {"QuickMenu", "TTT2_NX_QUICK_MENU", true}, {"DebugMenu", "TTT2_NX_DEBUG_MENU", true},
     {"AutoProfile", "TTT2_NX_AUTO_PROFILE", true}, // G228
+    {"Language", "TTT2_NX_LANGUAGE", false},
+    {"PlayerName", "TTT2_NX_PLAYER_NAME_MODE", false},
+    {"PlayerUsername", "TTT2_NX_PLAYER_USERNAME", false, true},
+    {"Rumble", "TTT2_NX_RUMBLE", true},
 };
 constexpr size_t kProfileKeys = 8; // G228: Resolution .. Weather, the keys [docked] and [handheld] take
 
@@ -141,9 +150,14 @@ constexpr const char *kReleaseDefaults[][2] = {
     {"TTT2_NX_FEEDBACK_COPY", "ps"},  {"TTT2_NX_RES", "720"},        {"TTT2_NX_SHADOWS", "full"},
     {"TTT2_NX_FXAA", "1"},            {"TTT2_NX_BLOOM", "1"},        {"TTT2_NX_DOF", "1"},
     {"TTT2_NX_SHAFTS", "1"},          {"TTT2_NX_HAZE", "1"},         {"TTT2_NX_WEATHER", "0"},
-    {"TTT2_NX_HUD", "0"},             {"TTT2_NX_SELECT_WELCOME", "1"}, {"TTT2_NX_QUICK_MENU", "1"},
+    {"TTT2_NX_HUD", "0"},             {"TTT2_NX_SELECT_WELCOME", "1"}, {"TTT2_NX_STARTUP_GOOD_MORNING", "1"},
+    {"TTT2_NX_QUICK_MENU", "1"},
     {"TTT2_NX_DEBUG_MENU", "0"},     {"TTT2_NX_STATS", "0"}, // G218
     {"TTT2_NX_AUTO_PROFILE", "1"}, // G228
+    {"TTT2_NX_LANGUAGE", "auto"},
+    {"TTT2_NX_PLAYER_NAME_MODE", "auto"},
+    {"TTT2_NX_PLAYER_USERNAME", ""},
+    {"TTT2_NX_RUMBLE", "1"},
 };
 // G228: the handheld profile's own defaults, only where neither [handheld] nor [game]/[dev] set that key.
 constexpr const char *kHandheldDefaults[][3] = {
@@ -175,6 +189,21 @@ constexpr const char *kDefaultSettings =
     "#   off = always use [docked]\n"
     "AutoProfile=on\n"
     "\n"
+    "# Game language.\n"
+    "#   auto = match the Switch system language (default)\n"
+    "#   en, es, fr, de, it, ru, ja, ko, nl, pt, zhs, zht = force a language\n"
+    "Language=auto\n"
+    "\n"
+    "# Player profile name shown in Player Information and menus.\n"
+    "#   auto   = use your Switch user profile (prompts profile selector if needed)\n"
+    "#   manual = use PlayerUsername below without showing the profile selector\n"
+    "PlayerName=auto\n"
+    "PlayerUsername=\"\"\n"
+    "\n"
+    "# Controller vibration (HD Rumble). Also respects the in-game Rumble option.\n"
+    "#   on / off (default: on)\n"
+    "Rumble=on\n"
+    "\n"
     "# Show the FPS and timing strip at the top of the screen.\n"
     "#   on / off (default: off)\n"
     "PerformanceHUD=off\n"
@@ -182,6 +211,10 @@ constexpr const char *kDefaultSettings =
     "# The announcer says \"Welcome\" on the character select screen.\n"
     "#   on / off (default: on)\n"
     "SelectScreenWelcome=on\n"
+    "\n"
+    "# The announcer says \"Good morning\" when the game starts.\n"
+    "#   on / off (default: on)\n"
+    "StartupGoodMorning=on\n"
     "\n"
     "# The R3 + Minus quick menu described at the top of this file.\n"
     "#   on / off (default: on)\n"
@@ -299,7 +332,10 @@ __attribute__((constructor(101))) void read_dev_settings() {
         dev_report() += "ttt2: nx: settings.ini: " + std::string(sname) + " " + name + " is not a setting, ignored\n";
         continue;
       }
-      std::string env = lowered(value);
+      std::string env = key->keep_case ? value : lowered(value);
+      if (key->keep_case && env.size() >= 2 && env.front() == '"' && env.back() == '"') {
+        env = env.substr(1, env.size() - 2);
+      }
       if (key->on_off) {
         if (env == "on" || env == "yes" || env == "true" || env == "1")
           env = "1";
@@ -355,7 +391,7 @@ void init_data_imports() {
 
 // Start-up steps with their time, to see where a start stalls. While a step
 // lasts over 15 s, a watchdog samples where the main thread is (paused for a
-// moment, svcGetThreadContext3) and logs the PC and
+// moment, svcGetThreadContext3, as t5dr-nx's profiler does) and logs the PC and
 // LR as ttt2-nx.elf offsets: aarch64-none-elf-addr2line -f -C -i -e
 // ttt2-nx.elf.
 std::atomic<uint64_t> g_stage_tick{0};
@@ -436,7 +472,7 @@ void stage(const char *name) {
 // (sys-clk's are only a request) and the CPU every thread used, each guest
 // thread named "OSThread address/guest core" (the core it runs on). A thread's
 // CPU is svcGetInfo(InfoType_ThreadTickCount), registered once per thread
-// (registering it again would count its time twice).
+// (t5dr-nx's double count: LECCIONES.md section 2).
 void heartbeat() {
   ClkrstSession cpu{}, gpu{}, emc{};
   const bool clocks =
@@ -565,10 +601,179 @@ void heartbeat() {
 }
 
 [[noreturn]] void quit(int code) {
+  cafe::host::nx::input_stop_rumble();
   std::fprintf(stderr, "ttt2: nx: exit %d\n", code);
   cafe::host::nx::flush_and_commit_log();
   // Not exit(): guest threads still run; Horizon tears the process down whole.
   svcExitProcess();
+}
+
+// Wii U Cafe OS cafe.language values:
+// 0=JA, 1=EN, 2=FR, 3=DE, 4=IT, 5=ES, 6=ZHS, 7=KO, 8=NL, 9=PT, 10=RU, 11=ZHT.
+void init_system_language() {
+  static constexpr const char *kLangNames[] = {
+      "ja", "en", "fr", "de", "it", "es", "zhs", "ko", "nl", "pt", "ru", "zht"};
+  const char *env = std::getenv("TTT2_NX_LANGUAGE");
+  std::string cfg = env ? lowered(env) : "auto";
+  if (cfg != "auto" && !cfg.empty()) {
+    struct Map { const char *name; uint32_t id; };
+    static constexpr Map kMap[] = {
+        {"ja", 0},  {"jp", 0},   {"japanese", 0},
+        {"en", 1},  {"english", 1},
+        {"fr", 2},  {"french", 2},
+        {"de", 3},  {"german", 3},
+        {"it", 4},  {"italian", 4},
+        {"es", 5},  {"spanish", 5},
+        {"zhs", 6}, {"zhcn", 6},
+        {"ko", 7},  {"korean", 7},
+        {"nl", 8},  {"dutch", 8},
+        {"pt", 9},  {"portuguese", 9},
+        {"ru", 10}, {"russian", 10},
+        {"zht", 11}, {"zhtw", 11},
+    };
+    for (const auto &m : kMap) {
+      if (cfg == m.name) {
+        cafe::os::set_system_language(m.id);
+        std::fprintf(stderr, "ttt2: nx: language: %s (cafe.language=%u, manual)\n",
+                     kLangNames[m.id], m.id);
+        return;
+      }
+    }
+    std::fprintf(stderr, "ttt2: nx: language: unknown '%s', falling back to auto\n",
+                 cfg.c_str());
+  }
+  uint32_t cafe_lang = 1; // English fallback
+  u64 lang_code = 0;
+  SetLanguage sys_lang = SetLanguage_ENUS;
+  Result rc = setInitialize();
+  if (R_SUCCEEDED(rc)) {
+    rc = setGetSystemLanguage(&lang_code);
+    if (R_SUCCEEDED(rc))
+      rc = setMakeLanguage(lang_code, &sys_lang);
+    setExit();
+  }
+  if (R_SUCCEEDED(rc)) {
+    switch (sys_lang) {
+    case SetLanguage_JA: cafe_lang = 0; break;
+    case SetLanguage_ENUS:
+    case SetLanguage_ENGB: cafe_lang = 1; break;
+    case SetLanguage_FR:
+    case SetLanguage_FRCA: cafe_lang = 2; break;
+    case SetLanguage_DE: cafe_lang = 3; break;
+    case SetLanguage_IT: cafe_lang = 4; break;
+    case SetLanguage_ES:
+    case SetLanguage_ES419: cafe_lang = 5; break;
+    case SetLanguage_ZHHANS:
+    case SetLanguage_ZHCN: cafe_lang = 6; break;
+    case SetLanguage_KO: cafe_lang = 7; break;
+    case SetLanguage_NL: cafe_lang = 8; break;
+    case SetLanguage_PT:
+    case SetLanguage_PTBR: cafe_lang = 9; break;
+    case SetLanguage_RU: cafe_lang = 10; break;
+    case SetLanguage_ZHHANT:
+    case SetLanguage_ZHTW: cafe_lang = 11; break;
+    default: cafe_lang = 1; break;
+    }
+  }
+  cafe::os::set_system_language(cafe_lang);
+  std::fprintf(stderr,
+               "ttt2: nx: language: %s (cafe.language=%u, switch SetLanguage=%d, rc=0x%X)\n",
+               kLangNames[cafe_lang], cafe_lang, static_cast<int>(sys_lang), rc);
+}
+
+// Keep printable ASCII (transliterating common Latin-1 UTF-8 accents) and cap at 16 chars
+// (the title's NNID/profile name buffer is 17 bytes including NUL).
+std::string sanitize_player_name(const std::string &raw) {
+  std::string out;
+  out.reserve(16);
+  for (size_t i = 0; i < raw.size() && out.size() < 16; ++i) {
+    const unsigned char c = static_cast<unsigned char>(raw[i]);
+    if (c >= 0x20 && c <= 0x7E) {
+      out.push_back(static_cast<char>(c));
+    } else if (c == 0xC3 && i + 1 < raw.size()) {
+      const unsigned char n = static_cast<unsigned char>(raw[++i]);
+      char mapped = 0;
+      if (n >= 0x80 && n <= 0x85) mapped = 'A';
+      else if (n == 0x87) mapped = 'C';
+      else if (n >= 0x88 && n <= 0x8B) mapped = 'E';
+      else if (n >= 0x8C && n <= 0x8F) mapped = 'I';
+      else if (n == 0x91) mapped = 'N';
+      else if (n >= 0x92 && n <= 0x96) mapped = 'O';
+      else if (n >= 0x99 && n <= 0x9C) mapped = 'U';
+      else if (n >= 0xA0 && n <= 0xA5) mapped = 'a';
+      else if (n == 0xA7) mapped = 'c';
+      else if (n >= 0xA8 && n <= 0xAB) mapped = 'e';
+      else if (n >= 0xAC && n <= 0xAF) mapped = 'i';
+      else if (n == 0xB1) mapped = 'n';
+      else if (n >= 0xB2 && n <= 0xB6) mapped = 'o';
+      else if (n >= 0xB9 && n <= 0xBC) mapped = 'u';
+      if (mapped) out.push_back(mapped);
+    }
+  }
+  while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+  while (!out.empty() && out.back() == ' ') out.pop_back();
+  return out;
+}
+
+void init_player_profile() {
+  const char *mode_env = std::getenv("TTT2_NX_PLAYER_NAME_MODE");
+  const std::string mode = mode_env ? lowered(mode_env) : "auto";
+  if (mode == "manual") {
+    const char *user_env = std::getenv("TTT2_NX_PLAYER_USERNAME");
+    const std::string name = sanitize_player_name(user_env ? user_env : "");
+    if (!name.empty()) {
+      cafe::os::set_player_name(name.c_str());
+      std::fprintf(stderr, "ttt2: nx: player profile: '%s' (manual)\n", name.c_str());
+    } else {
+      std::fprintf(stderr, "ttt2: nx: player profile: manual mode with empty PlayerUsername, keeping default\n");
+    }
+    return;
+  }
+
+  Result rc = accountInitialize(AccountServiceType_Application);
+  if (R_FAILED(rc)) {
+    std::fprintf(stderr, "ttt2: nx: player profile: accountInitialize failed 0x%X, keeping default\n", rc);
+    return;
+  }
+  const char *source = "none";
+  AccountUid uid{};
+  rc = accountGetPreselectedUser(&uid);
+  if (R_SUCCEEDED(rc) && accountUidIsValid(&uid)) {
+    source = "preselected";
+  } else {
+    // Require the player to pick a Switch user profile: pressing B re-opens the selector.
+    while (!accountUidIsValid(&uid) && appletMainLoop()) {
+      PselUserSelectionSettings psel{};
+      Result psel_rc = pselShowUserSelector(&uid, &psel);
+      if (R_SUCCEEDED(psel_rc) && accountUidIsValid(&uid)) {
+        source = "selector";
+        break;
+      }
+      std::fprintf(stderr, "ttt2: nx: player profile: selector cancelled/failed (rc=0x%X), prompting again\n", psel_rc);
+      svcSleepThread(100'000'000ULL);
+    }
+  }
+
+  std::string final_name;
+  if (accountUidIsValid(&uid)) {
+    AccountProfile profile{};
+    if (R_SUCCEEDED(accountGetProfile(&profile, uid))) {
+      AccountProfileBase base{};
+      if (R_SUCCEEDED(accountProfileGet(&profile, nullptr, &base))) {
+        base.nickname[sizeof(base.nickname) - 1] = '\0';
+        final_name = sanitize_player_name(base.nickname);
+      }
+      accountProfileClose(&profile);
+    }
+  }
+  accountExit();
+
+  if (!final_name.empty()) {
+    cafe::os::set_player_name(final_name.c_str());
+    std::fprintf(stderr, "ttt2: nx: player profile: '%s' (%s)\n", final_name.c_str(), source);
+  } else {
+    std::fprintf(stderr, "ttt2: nx: player profile: no usable nickname (%s), keeping default\n", source);
+  }
 }
 
 } // namespace
@@ -579,6 +784,8 @@ int main(int, char **) {
   host::nx::install_crash_handler();
   host::nx::debug_menu_init();
   std::fputs(dev_report().c_str(), stderr);
+  init_system_language();
+  init_player_profile();
   host::nx::ensure_forwarder_npdm();
   host::nx::log_core_setup();
   // P2: official Horizon handheld GPU boost (460.8 MHz GPU / 1331.2 MHz RAM

@@ -20,8 +20,13 @@ The `[game]` section:
 | Key | Values | Default | Notes |
 |---|---|---|---|
 | `AutoProfile` | `on` / `off` | `on` | The `[docked]` or `[handheld]` graphics profile follows the console's mode, also when you dock or undock while playing. `off`: always `[docked]`. |
+| `Language` | `auto`, `en`, `es`, `fr`, `de`, `it`, `ru`, `ja`, `ko`, `nl`, `pt`, `zhs`, `zht` | `auto` | Game language. `auto` matches the Switch system language. |
+| `PlayerName` | `auto` / `manual` | `auto` | `auto` uses your Switch user profile (prompts the profile selector if needed); `manual` uses `PlayerUsername` without showing the selector. |
+| `PlayerUsername` | string (up to 16 chars) | `""` | Custom player name shown in Player Information and menus when `PlayerName=manual`. |
+| `Rumble` | `on` / `off` | `on` | Controller HD Rumble. Also respects the in-game Rumble option. |
 | `PerformanceHUD` | `on` / `off` | `off` | FPS and timing strip at the top of the screen. |
 | `SelectScreenWelcome` | `on` / `off` | `on` | The announcer's "Welcome" on the character select screen. |
+| `StartupGoodMorning` | `on` / `off` | `on` | The announcer's "Good morning" on startup. |
 | `QuickMenu` | `on` / `off` | `on` | R3 + Minus opens the quick menu. |
 | `DebugMenu` | `on` / `off` | `off` | The full development menu (for testing). |
 

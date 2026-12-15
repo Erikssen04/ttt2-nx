@@ -13,5 +13,7 @@ void input_init();
 void input_poll();
 // The title's "several players" check (as host::on_own_controllers).
 void input_set_own_check(std::function<bool(bool joined)> check);
+// Stops any active controller vibration (call before exit).
+void input_stop_rumble();
 
 } // namespace cafe::host::nx

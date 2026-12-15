@@ -8,10 +8,13 @@
 #include "host/local_time.h"
 
 #include "cafe/export.h"
+#include "cafe/ppc_ops.h"
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <mutex>
 
 namespace cafe::os {
 namespace {
@@ -71,8 +74,19 @@ Result act_principal_id_ex(be<uint32_t>* id, uint8_t) {
     if (id) *id = 0;
     return kNoNetworkAccount;
 }
+std::mutex g_player_name_mutex;
+char g_player_name[17] = "";
+
 Result act_account_id(char* out) {
-    if (out) std::strcpy(out, "TTT2Player");
+    if (out) {
+        std::lock_guard lock(g_player_name_mutex);
+        if (g_player_name[0] != '\0') {
+            std::strncpy(out, g_player_name, 16);
+            out[16] = '\0';
+        } else {
+            std::strcpy(out, "TTT2Player");
+        }
+    }
     return kSuccess;
 }
 Result act_country(char* out) {
@@ -115,6 +129,23 @@ Result ACPGetNetworkTime(be<int64_t>* time, be<uint32_t>* unknown) {
 }
 
 } // namespace
+
+void set_player_name(const char* name) {
+    std::lock_guard lock(g_player_name_mutex);
+    std::memset(g_player_name, 0, sizeof(g_player_name));
+    if (name && name[0] != '\0') {
+        std::strncpy(g_player_name, name, sizeof(g_player_name) - 1);
+    }
+}
+
+void get_player_name(char* out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    std::lock_guard lock(g_player_name_mutex);
+    std::memset(out, 0, out_size);
+    if (g_player_name[0] != '\0') {
+        std::strncpy(out, g_player_name, out_size - 1);
+    }
+}
 
 CAFE_EXPORT(nn_ndm, Initialize__Q2_2nn3ndmFv, ndm_ok);
 CAFE_EXPORT(nn_ndm, Finalize__Q2_2nn3ndmFv, ndm_ok);
@@ -161,3 +192,22 @@ CAFE_EXPORT(nn_acp, ACPGetNetworkTime, ACPGetNetworkTime);
 CAFE_EXPORT(nn_acp, ACPConvertNetworkTimeToOSCalendarTime, ACPConvertNetworkTimeToOSCalendarTime);
 
 } // namespace cafe::os
+
+// Local account profile initializer (08DFE1D0): copy the host profile name into
+// *(obj + 12) + 8 while keeping *(obj + 8) = 0 and nn_act::IsNetworkAccount() false
+// so Online Mode stays cleanly offline. Offline menus display common_1598 (patched
+// in title/presentation.cpp).
+PPC_FUNC(sub_08DFE1D0_orig);
+PPC_FUNC(sub_08DFE1D0) {
+    const uint32_t obj = ctx.r[3];
+    sub_08DFE1D0_orig(ctx, base);
+    if (obj == 0) return;
+    const uint32_t info = PPC_LOAD_U32(obj + 12);
+    if (info == 0) return;
+    char name[17]{};
+    cafe::os::get_player_name(name, sizeof(name));
+    if (name[0] != '\0') {
+        std::memcpy(base + info + 8, name, sizeof(name));
+        std::fprintf(stderr, "ttt2: nn_act: profile name set to '%s'\n", name);
+    }
+}

@@ -215,7 +215,7 @@ target_compile_options(ttt2-nx PRIVATE ${NX_WARNINGS})
 target_link_libraries(ttt2-nx PRIVATE cafe_runtime ttt2_generated nx_selftest_shaders) # (object files: direct consumer)
 target_link_options(ttt2-nx PRIVATE -Wl,-Map=${CMAKE_BINARY_DIR}/ttt2-nx.map)
 
-nx_generate_nacp(ttt2-nx.nacp NAME "Tekken Tag Tournament 2 (nx)" AUTHOR "Erikssen04" VERSION "0.0.1")
+nx_generate_nacp(ttt2-nx.nacp NAME "Tekken Tag Tournament 2" AUTHOR "Erikssen04" VERSION "1.1.0")
 # Icon (256x256 JPEG) from the user's own art, kept out of git in local/icon/; without it, libnx's default icon.
 set(TTT2_NX_ICON "${CMAKE_SOURCE_DIR}/local/icon/ttt2-icon.jpg" CACHE FILEPATH "NRO icon (256x256 JPEG)")
 if(EXISTS "${TTT2_NX_ICON}")

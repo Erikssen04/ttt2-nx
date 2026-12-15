@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 namespace cafe::host {
 namespace {
@@ -44,6 +45,97 @@ uint32_t g_stat_q_min = UINT32_MAX, g_stat_q_max = 0;
 uint32_t g_stat_busy_min = UINT32_MAX, g_stat_busy_max = 0;
 uint32_t g_stat_samples = 0;
 int64_t g_stat_last_us = 0, g_stat_max_gap_us = 0;
+
+// Startup announcer "Good morning" (se_Aly_SeStart tone 3: morning_c, IDSP DSP-ADPCM in data028.bin).
+// Decoded directly from the user's game files on open_audio() because the Wii U title does not mount
+// the arcade-only se_Aly_SeStart bank automatically. Mixed into audout as the initial loading icon appears.
+std::vector<float> g_good_morning_pcm;
+size_t g_good_morning_pos = 0;
+uint32_t g_good_morning_wait_frames = 156000; // ~3.25 s after first AX audio frame (matches bottom-right loading icon)
+bool g_good_morning_logged = false;
+
+uint32_t read_be32(const uint8_t* p) {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+int16_t read_be16(const uint8_t* p) {
+    return static_cast<int16_t>((uint16_t(p[0]) << 8) | uint16_t(p[1]));
+}
+
+void load_startup_good_morning() {
+    const char* v = std::getenv("TTT2_NX_STARTUP_GOOD_MORNING");
+    if (v && std::strcmp(v, "0") == 0) return;
+
+    // se_Aly_SeStart PACK + 0xA5C0 in EU v16 data028.bin (verified IDSP header: 44100 Hz mono, 0x6D00 B ADPCM).
+    constexpr long kMorningIdspOffset = 0x85846D0L + 0xA5C0L;
+    std::FILE* f = std::fopen("sdmc:/switch/ttt2-nx/game/content/hdd/data028.bin", "rb");
+    if (!f) return;
+    uint8_t hdr[0xA0];
+    const bool ok_hdr = (std::fseek(f, kMorningIdspOffset, SEEK_SET) == 0 && std::fread(hdr, 1, sizeof(hdr), f) == sizeof(hdr));
+    if (!ok_hdr || std::memcmp(hdr, "IDSP", 4) != 0) {
+        std::fclose(f);
+        std::fprintf(stderr, "ttt2: audio: startup good morning: IDSP header not found in data028.bin\n");
+        return;
+    }
+    const uint32_t sr = read_be32(hdr + 0x0C);
+    const uint32_t nsamp = read_be32(hdr + 0x10);
+    const uint32_t data_off = read_be32(hdr + 0x28);
+    const uint32_t data_sz = read_be32(hdr + 0x2C);
+    if (sr < 8000 || sr > 96000 || nsamp == 0 || nsamp > 480000 || data_off < 0xA0 || data_sz == 0 || data_sz > 512 * 1024) {
+        std::fclose(f);
+        return;
+    }
+    int16_t coefs[16];
+    for (int i = 0; i < 16; ++i) coefs[i] = read_be16(hdr + 0x5C + i * 2);
+
+    std::vector<uint8_t> adpcm(data_sz);
+    const bool ok_data = (std::fseek(f, kMorningIdspOffset + static_cast<long>(data_off), SEEK_SET) == 0 &&
+                          std::fread(adpcm.data(), 1, data_sz, f) == data_sz);
+    std::fclose(f);
+    if (!ok_data) return;
+
+    std::vector<float> src;
+    src.reserve(nsamp);
+    int32_t h1 = 0, h2 = 0;
+    size_t off = 0;
+    while (src.size() < nsamp && off < adpcm.size()) {
+        const uint8_t fh = adpcm[off++];
+        const int32_t scale = 1 << (fh & 0xF);
+        const int32_t cidx = (fh >> 4) & 0x7;
+        const int32_t c1 = coefs[cidx * 2];
+        const int32_t c2 = coefs[cidx * 2 + 1];
+        for (int b = 0; b < 7 && off < adpcm.size() && src.size() < nsamp; ++b) {
+            const uint8_t byte = adpcm[off++];
+            for (int shift = 4; shift >= 0 && src.size() < nsamp; shift -= 4) {
+                int32_t nib = (byte >> shift) & 0xF;
+                if (nib >= 8) nib -= 16;
+                int32_t s = ((nib * scale) << 11) + 1024 + c1 * h1 + c2 * h2;
+                s >>= 11;
+                if (s > 32767) s = 32767;
+                else if (s < -32768) s = -32768;
+                h2 = h1;
+                h1 = s;
+                src.push_back(static_cast<float>(s) / 32768.0f);
+            }
+        }
+    }
+    if (src.empty()) return;
+
+    // Linear resample src (sr Hz) -> kAudioRate (48000 Hz) mono float.
+    const size_t out_len = static_cast<size_t>((static_cast<uint64_t>(src.size()) * kAudioRate) / sr);
+    g_good_morning_pcm.resize(out_len);
+    const double step = static_cast<double>(sr) / static_cast<double>(kAudioRate);
+    for (size_t i = 0; i < out_len; ++i) {
+        const double pos = i * step;
+        const size_t i0 = static_cast<size_t>(pos);
+        const size_t i1 = std::min(i0 + 1, src.size() - 1);
+        const float frac = static_cast<float>(pos - static_cast<double>(i0));
+        g_good_morning_pcm[i] = (src[i0] * (1.0f - frac) + src[i1] * frac) * 0.80f;
+    }
+    g_good_morning_pos = 0;
+    g_good_morning_logged = false;
+    std::fprintf(stderr, "ttt2: audio: startup good morning loaded (%u Hz -> %u Hz, %zu frames)\n",
+                 sr, kAudioRate, g_good_morning_pcm.size());
+}
 
 int16_t to_s16(float f) {
     if (!(f > -1.0f)) return f != f ? 0 : -32768; // NaN: 0
@@ -130,6 +222,7 @@ void open_audio() {
     g_active = true;
     std::fprintf(stderr, "ttt2: audio: audout %u Hz stereo, %u slots of %u frames, volume %.0f%% (stats=%s)\n", kAudioRate, kSlots,
                  kSlotFrames, g_volume * 100.0f, g_audio_stats ? "on" : "off");
+    load_startup_good_morning();
 }
 
 bool audio_device_active() { return g_active; }
@@ -177,7 +270,31 @@ void queue_audio(const float* frames, uint32_t count) {
         }
         int16_t* out = static_cast<int16_t*>(g_slots[g_filling].buffer.buffer) + 2 * g_filled;
         const uint32_t n = std::min(count - done, kSlotFrames - g_filled);
-        for (uint32_t i = 0; i < 2 * n; ++i) out[i] = to_s16(frames[2 * done + i] * g_volume);
+        if (!g_good_morning_pcm.empty()) {
+            for (uint32_t f = 0; f < n; ++f) {
+                float add = 0.0f;
+                if (g_good_morning_wait_frames > 0) {
+                    --g_good_morning_wait_frames;
+                } else if (g_good_morning_pos < g_good_morning_pcm.size()) {
+                    if (!g_good_morning_logged) {
+                        g_good_morning_logged = true;
+                        std::fprintf(stderr, "ttt2: audio: startup good morning playing (%zu frames)\n",
+                                     g_good_morning_pcm.size());
+                    }
+                    add = g_good_morning_pcm[g_good_morning_pos++];
+                }
+                const float l = std::clamp(frames[2 * (done + f)] + add, -1.0f, 1.0f);
+                const float r = std::clamp(frames[2 * (done + f) + 1] + add, -1.0f, 1.0f);
+                out[2 * f] = to_s16(l * g_volume);
+                out[2 * f + 1] = to_s16(r * g_volume);
+            }
+            if (g_good_morning_pos >= g_good_morning_pcm.size()) {
+                g_good_morning_pcm.clear();
+                g_good_morning_pcm.shrink_to_fit();
+            }
+        } else {
+            for (uint32_t i = 0; i < 2 * n; ++i) out[i] = to_s16(frames[2 * done + i] * g_volume);
+        }
         g_filled += n;
         done += n;
         if (g_filled == kSlotFrames) {

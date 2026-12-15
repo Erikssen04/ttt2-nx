@@ -100,7 +100,7 @@ uint32_t sideways_buttons(uint64_t p, Grip g) {
         map(HidNpadButton_B, os::vpad::kY);
         map(HidNpadButton_StickR, os::vpad::kStickL);
     }
-    // Console-tested: SL / SR of either side, + or - is start.
+    // As in tkdr-nx's switch_pad.c (console-tested): SL / SR of either side, + or - is start.
     map(HidNpadButton_AnySL, os::vpad::kL);
     map(HidNpadButton_AnySR, os::vpad::kR);
     map(HidNpadButton_Plus | HidNpadButton_Minus, os::vpad::kPlus);
@@ -255,6 +255,94 @@ void pointer_update(const PadState& p1) {
     g_pointer.y = std::clamp(g_pointer.y, 0.0f, 1.0f);
 }
 
+// HD Rumble per physical Switch pad (pad 0 = Handheld / Npad 1, pads 1-3 = Npad 2-4).
+struct PadRumble {
+    HidNpadIdType id = HidNpadIdType_Other;
+    HidNpadStyleTag tag = static_cast<HidNpadStyleTag>(0);
+    HidVibrationDeviceHandle handles[2]{};
+    s32 count = 0;
+    float last_low = 0.0f;
+    float last_high = 0.0f;
+    uint64_t last_send_ms = 0;
+};
+bool g_rumble_enabled = true;
+std::array<PadRumble, kPads> g_pad_rumble{};
+
+void rumble_send(PadRumble& pr, float low, float high, uint64_t now_ms) {
+    if (pr.count <= 0) return;
+    // Calibrated dual-band HD Rumble for Switch LRA actuators:
+    // - low (f12): continuous analog heavy motor (0..1) with gamma curve & dynamic bass frequency.
+    // - high (f13): crisp impact pulse (binary 0/1 on PS3) kept subtle so it never masks low's dynamics.
+    const float cl = std::clamp(low, 0.0f, 1.0f);
+    const float ch = std::clamp(high, 0.0f, 1.0f);
+    const float amp_l = cl > 0.0f ? std::pow(cl, 1.35f) * 0.56f : 0.0f;
+    const float amp_h = ch > 0.0f ? (0.14f + cl * 0.14f) * ch : 0.0f;
+    const float freq_l = 80.0f + cl * 60.0f;   // 80..140 Hz (deep thump -> punchy impact)
+    const float freq_h = 240.0f + cl * 80.0f;  // 240..320 Hz (crisp hit texture)
+    HidVibrationValue vals[2]{};
+    for (s32 i = 0; i < pr.count; ++i) {
+        vals[i].amp_low = amp_l;
+        vals[i].freq_low = freq_l;
+        vals[i].amp_high = amp_h;
+        vals[i].freq_high = freq_h;
+    }
+    hidSendVibrationValues(pr.handles, vals, pr.count);
+    pr.last_low = cl;
+    pr.last_high = ch;
+    pr.last_send_ms = now_ms;
+}
+
+void rumble_ensure_handles(int pad_idx, const PadState& pad) {
+    PadRumble& pr = g_pad_rumble[static_cast<size_t>(pad_idx)];
+    HidNpadIdType id = HidNpadIdType_No1;
+    HidNpadStyleTag tag = static_cast<HidNpadStyleTag>(0);
+    s32 count = 0;
+    const uint32_t style = padGetStyleSet(&pad);
+    if (pad_idx == 0 && pad.active_handheld) {
+        id = HidNpadIdType_Handheld;
+        tag = HidNpadStyleTag_NpadHandheld;
+        count = 2;
+    } else {
+        id = static_cast<HidNpadIdType>(HidNpadIdType_No1 + pad_idx);
+        if (style & HidNpadStyleTag_NpadFullKey) {
+            tag = HidNpadStyleTag_NpadFullKey;
+            count = 1;
+        } else if (style & HidNpadStyleTag_NpadJoyDual) {
+            tag = HidNpadStyleTag_NpadJoyDual;
+            count = 2;
+        } else if (style & HidNpadStyleTag_NpadJoyLeft) {
+            tag = HidNpadStyleTag_NpadJoyLeft;
+            count = 1;
+        } else if (style & HidNpadStyleTag_NpadJoyRight) {
+            tag = HidNpadStyleTag_NpadJoyRight;
+            count = 1;
+        }
+    }
+    if (count == 0) {
+        pr.count = 0;
+        pr.tag = static_cast<HidNpadStyleTag>(0);
+        return;
+    }
+    if (pr.id == id && pr.tag == tag && pr.count == count) return;
+    if (pr.count > 0 && (pr.last_low > 0.0f || pr.last_high > 0.0f)) {
+        rumble_send(pr, 0.0f, 0.0f, 0);
+    }
+    std::memset(pr.handles, 0, sizeof(pr.handles));
+    const Result rc = hidInitializeVibrationDevices(pr.handles, count, id, tag);
+    if (R_SUCCEEDED(rc)) {
+        pr.id = id;
+        pr.tag = tag;
+        pr.count = count;
+        pr.last_low = 0.0f;
+        pr.last_high = 0.0f;
+        pr.last_send_ms = 0;
+    } else {
+        pr.count = 0;
+        std::fprintf(stderr, "ttt2: nx: rumble: hidInitializeVibrationDevices(pad=%d id=%d tag=0x%X) rc=0x%X\n",
+                     pad_idx, static_cast<int>(id), static_cast<unsigned>(tag), rc);
+    }
+}
+
 } // namespace
 
 void input_init() {
@@ -277,7 +365,17 @@ void input_init() {
     std::fprintf(stderr, "ttt2: nx: PAINT (G147 c): from the title's paint object; touch %s, strokes to guest memory %s\n",
                  g_paint_gate ? "only on its screen" : "everywhere (TTT2_NX_PAINT_GATE=0)",
                  g_paint_write_back ? "while it is open" : "off (TTT2_NX_PAINT_WRITE_BACK=0)");
+    if (const char* v = std::getenv("TTT2_NX_RUMBLE"); v && std::strcmp(v, "0") == 0) g_rumble_enabled = false;
+    std::fprintf(stderr, "ttt2: nx: rumble: %s\n", g_rumble_enabled ? "on" : "off (TTT2_NX_RUMBLE=0)");
     g_ready = true;
+}
+
+void input_stop_rumble() {
+    for (auto& pr : g_pad_rumble) {
+        if (pr.count > 0 && (pr.last_low > 0.0f || pr.last_high > 0.0f)) {
+            rumble_send(pr, 0.0f, 0.0f, 0);
+        }
+    }
 }
 
 void input_set_own_check(std::function<bool(bool)> check) {
@@ -496,6 +594,55 @@ void input_poll() {
     os::set_gamepad_state(gamepad);
     os::set_pro_controller_states(pro);
     if (!menu_open) joycon_profiles_update(slots);
+
+    // Update Switch HD Rumble from the title's dual-band motor state.
+    {
+        const uint64_t now_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+        std::array<float, kPads> pad_low{};
+        std::array<float, kPads> pad_high{};
+        if (g_rumble_enabled && !menu_open) {
+            const auto rumble = os::get_rumble_states();
+            int first = -1;
+            for (int i = 0; i < kPads && first < 0; ++i) {
+                if (present[i]) first = i;
+            }
+            for (size_t s = 0; s < rumble.size(); ++s) {
+                if ((rumble[s].low <= 0.0f && rumble[s].high <= 0.0f) || now_ms >= rumble[s].expire_ms) continue;
+                int target_pad = -1;
+                if (g_own) {
+                    if (s < g_owners.size() && g_owners[s]) target_pad = *g_owners[s];
+                } else {
+                    target_pad = (s == 0) ? first : static_cast<int>(s);
+                }
+                if (target_pad >= 0 && target_pad < kPads && present[target_pad]) {
+                    // Smooth fade-out over the last 35 ms so short hits feel crisp instead of buzzing.
+                    const uint64_t rem = rumble[s].expire_ms - now_ms;
+                    const float env = rem < 35u ? static_cast<float>(rem) / 35.0f : 1.0f;
+                    const size_t idx = static_cast<size_t>(target_pad);
+                    pad_low[idx] = std::max(pad_low[idx], rumble[s].low * env);
+                    pad_high[idx] = std::max(pad_high[idx], rumble[s].high * env);
+                }
+            }
+        }
+        for (int i = 0; i < kPads; ++i) {
+            PadRumble& pr = g_pad_rumble[static_cast<size_t>(i)];
+            if (!present[i]) {
+                pr.count = 0;
+                pr.last_low = 0.0f;
+                pr.last_high = 0.0f;
+                continue;
+            }
+            rumble_ensure_handles(i, g_pads[i]);
+            const float tl = pad_low[static_cast<size_t>(i)];
+            const float th = pad_high[static_cast<size_t>(i)];
+            const bool active = tl > 0.0f || th > 0.0f;
+            if (std::fabs(tl - pr.last_low) > 0.015f || std::fabs(th - pr.last_high) > 0.015f ||
+                (active && now_ms - pr.last_send_ms >= 20)) {
+                rumble_send(pr, tl, th, now_ms);
+            }
+        }
+    }
 }
 
 } // namespace cafe::host::nx

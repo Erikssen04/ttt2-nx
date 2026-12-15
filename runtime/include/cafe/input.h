@@ -59,4 +59,12 @@ bool take_select_chord();
 void set_input_step(uint32_t every);
 bool input_step_delivered();
 
+// Controller rumble demand from sub_03485924 (dual-band low/high) or VPAD/WPAD fallback.
+struct RumbleState {
+    float low = 0.0f;       // 0..1 heavy / low-frequency motor (f13)
+    float high = 0.0f;      // 0..1 light / high-frequency motor (f12)
+    uint64_t expire_ms = 0; // steady_clock ms; 0 = off
+};
+std::array<RumbleState, 1 + kProControllers> get_rumble_states();
+
 } // namespace cafe::os

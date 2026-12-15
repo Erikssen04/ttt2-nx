@@ -13,9 +13,9 @@ This is not an emulator. The game's Wii U PowerPC executable (`Tekken.rpx`) is s
 - **Native deko3d renderer**: direct Tegra X1 command submission, hardware vsync pacing, FXAA and bilinear filtering.
 - **No shader stutter**: the builder compiles ~13,100 shaders from your game ahead of time (`shaders.dkc` + `shadercache.bin`); any shader still missing is compiled on the console in the background.
 - **Hardware-decoded movies**: the builder re-encodes the game's MPEG-1 movies to H.265 for the Switch's video decoder (NVDEC). The CPU is free during movies and the game takes ~5.6 GB less on the card. Audio and timing are the original ones.
-- **From Petexy's Ultimate Edition**: no forced input delay, Solo Ghost Battle, Tekken 8-style Practice Mode (live frame data, 3D hitboxes, top-down view, input history, position reset), local multiplayer, and the restored character select announcer line.
+- **From Petexy's Ultimate Edition**: no forced input delay, Solo Ghost Battle, Tekken 8-style Practice Mode (live frame data, 3D hitboxes, top-down view, input history, position reset), and local multiplayer.
 
-## Performance
+## Resolution
 
 - **Docked: 720p. Handheld: 540p.** These are the defaults, at the console's stock clocks.
 - **Stable 60 fps in fights.**
@@ -38,7 +38,7 @@ This is not an emulator. The game's Wii U PowerPC executable (`Tekken.rpx`) is s
 
 Movies are compressed to H.265 by default (`--videos auto`; to keep the originals use `--videos skip`). The builder checks the game, recompiles it, builds the `.nro`, the shader cache and the H.265 movies, and leaves a ready-to-copy `build/sd/switch/ttt2-nx/` folder. It installs what it needs (Docker images; on Windows, optionally Python and FFmpeg for fast NVENC encoding on NVIDIA GPUs). The first build takes about 1-2 hours; later ones reuse the cache.
 
-**Icon:** the `.nro` can have a custom icon (any `.jpg` or `.png`, it is resized to 256x256). A good source is [SteamGridDB](https://www.steamgriddb.com/): search for *Tekken Tag Tournament 2* and download an icon or a square grid image.
+**Icon:** the `.nro` can have a custom icon (any `.jpg` or `.png`, it is resized to 256x256). A good source is [SteamGridDB](https://www.steamgriddb.com/).
 
 ## Installing on the Switch
 
@@ -76,8 +76,13 @@ Everything you can configure is in `sdmc:/switch/ttt2-nx/settings.ini`. The game
 | Option | Section | Values | Default |
 |---|---|---|---|
 | `AutoProfile` | `[game]` | `on` / `off`: switch between the docked and handheld graphics when you dock or undock | `on` |
+| `Language` | `[game]` | `auto` (Switch system language), `en`, `es`, `fr`, `de`, `it`, `ru`, `ja`, `ko`, `nl`, `pt`, `zhs`, `zht` | `auto` |
+| `PlayerName` | `[game]` | `auto` (Switch user profile selector) / `manual` (use `PlayerUsername`) | `auto` |
+| `PlayerUsername` | `[game]` | Custom player name when `PlayerName=manual` (up to 16 chars) | `""` |
+| `Rumble` | `[game]` | `on` / `off`: controller HD Rumble (also respects the in-game Rumble option) | `on` |
 | `PerformanceHUD` | `[game]` | `on` / `off`: FPS strip at the top of the screen | `off` |
 | `SelectScreenWelcome` | `[game]` | `on` / `off`: the announcer's "Welcome" on the character select screen | `on` |
+| `StartupGoodMorning` | `[game]` | `on` / `off`: the announcer's "Good morning" on startup | `on` |
 | `QuickMenu` | `[game]` | `on` / `off`: the R3 + Minus menu | `on` |
 | `Resolution` | `[docked]`, `[handheld]` | `auto`, `360`, `480`, `540`, `720`, `900`, `1080` | `720` docked, `540` handheld |
 | `Shadows` | `[docked]`, `[handheld]` | `full`, `half`, `low`, `chars`, `off` | `full` |
@@ -88,13 +93,14 @@ Details of every option: [NOTES.md](NOTES.md).
 
 ## Known issues
 
-**Still missing:**
-
-- Player username
-- Gamepad rumble
-- Compatibility with Petexy's Tekken 7 and 8 characters
+No documented issues.
 
 If you hit a bug, open an issue with `sdmc:/switch/ttt2-nx/logs/console logs/ttt2-nx.log` attached (and your `settings.ini` if you changed it). Logs hold diagnostics only, never game files.
+
+## Planned for a future release
+
+- Compatibility with Petexy's Tekken 7 and 8 characters
+- Other console versions' exclusive features
 
 ## Documentation
 
@@ -102,7 +108,6 @@ If you hit a bug, open an issue with `sdmc:/switch/ttt2-nx/logs/console logs/ttt
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how the port works: recompiler, Wii U runtime, deko3d renderer, shaders, movies, Switch host
 - [NOTES.md](NOTES.md): `settings.ini`, the R3 + Minus menu and the log
 - [docs/wii-u-to-switch-lessons.md](docs/wii-u-to-switch-lessons.md): what this port taught us, for other Wii U → Switch ports
-- [docs/porting-a-wii-u-game-prompt.md](docs/porting-a-wii-u-game-prompt.md): a fill-in prompt to start a new Wii U port with a coding agent
 
 ## Credits
 

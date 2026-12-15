@@ -28,6 +28,10 @@
 #include <set>
 #include <string>
 
+namespace cafe::os {
+void get_player_name(char* out, size_t out_size);
+}
+
 namespace cafe::title {
 
 void system_info_created(uint32_t info);
@@ -501,6 +505,51 @@ void prepare_presentation() {
     // (an ideograph in CONTROLLER SETUP's "Press the [+] Button", user g199d/g200). The Wii U's button names (+, -,
     // A, B, X, Y) are the Switch's, at the same places.
     std::fprintf(stderr, "ttt2: nx: texts keep the Wii U's button names (G201a)\n");
+    // Patch common_1598 ("Player" / "Jugador" / "Joueur" / "Spieler" / "Giocatore" / "Игрок")
+    // in the 7 language NTXB banks of data003 so offline menus and Player Information show the Switch user's name.
+    {
+        char pname_buf[17]{};
+        cafe::os::get_player_name(pname_buf, sizeof(pname_buf));
+        const std::string pname(pname_buf);
+        if (!pname.empty()) {
+            static constexpr uint32_t kLangBanks[] = {
+                0xDA512905u, 0xAD2374C1u, 0xDAB4CBB0u, 0xACB41038u, 0x41C72164u, 0x40E906BBu, 0xDB9AEC6Fu,
+            };
+            static constexpr char kKey[] = "common_1598";
+            static constexpr char kNextKey[] = "common_1599";
+            std::map<uint32_t, std::vector<uint8_t>> patched;
+            for (const uint32_t hash : kLangBanks) {
+                uint8_t flags[8]{};
+                auto bank = game_entry(kFontArchive, hash, &flags);
+                if (!bank || !text::is_bank(*bank)) continue;
+                const auto it = std::search(bank->begin(), bank->end(), kKey, kKey + sizeof(kKey));
+                if (it == bank->end()) continue;
+                const size_t kpos = static_cast<size_t>(it - bank->begin());
+                const size_t header = kpos + 12; // "common_1598\0" is 12 bytes (4-byte aligned)
+                const size_t tstart = header + 4;
+                const auto it_next = std::search(bank->begin() + static_cast<ptrdiff_t>(tstart), bank->end(),
+                                                 kNextKey, kNextKey + sizeof(kNextKey));
+                if (it_next == bank->end()) continue;
+                const size_t gap = static_cast<size_t>(it_next - (bank->begin() + static_cast<ptrdiff_t>(tstart)));
+                if (gap < 4) continue;
+                const size_t max_chars = gap - 2; // leave at least 2 NUL bytes before common_1599
+                const std::string fit = pname.substr(0, std::min(pname.size(), max_chars));
+                std::memset(bank->data() + tstart, 0, gap);
+                std::memcpy(bank->data() + tstart, fit.data(), fit.size());
+                (*bank)[header + 2] = static_cast<uint8_t>(fit.size() >> 8);
+                (*bank)[header + 3] = static_cast<uint8_t>(fit.size() & 0xFFu);
+                patched[hash] = archive::pack(*bank, hash, flags);
+            }
+            if (!patched.empty()) {
+                if (vfs::set_archive_entries(kFontArchive, patched)) {
+                    std::fprintf(stderr, "ttt2: nx: player name '%s' patched in %zu language text banks (common_1598)\n",
+                                 pname.c_str(), patched.size());
+                } else {
+                    std::fprintf(stderr, "ttt2: nx: warning: failed to apply player name to %s\n", kFontArchive);
+                }
+            }
+        }
+    }
 #else
     // Texts name buttons by code points only the changed fonts show as icons.
     std::vector<Bank> banks = read_banks(kFontArchive), patch = read_banks(kPatchArchive);

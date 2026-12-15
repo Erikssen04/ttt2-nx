@@ -9,12 +9,14 @@
 
 #include "cafe/export.h"
 #include "cafe/input.h"
+#include "cafe/ppc_ops.h"
 #include "cafe/vfs.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -29,6 +31,14 @@ std::mutex g_input_mutex;
 GamepadState g_gamepad{};
 uint32_t g_previous_hold = 0;
 std::array<std::optional<GamepadState>, kProControllers> g_pro{};
+std::array<RumbleState, 1 + kProControllers> g_rumble{};
+uint32_t g_rumble_logs = 0;
+
+uint64_t rumble_now_ms() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
 
 // A Pro Controller's reads. Once connected, it shows no buttons for
 // kSettleReads reads, so that the title has seen it connect before it sees
@@ -358,8 +368,38 @@ int32_t VPADRead(int32_t channel, VPADStatus* status, uint32_t count, be<int32_t
 
 void VPADSetBtnRepeat(int32_t, float, float) {}
 void VPADSetAccParam(int32_t, float, float) {}
-int32_t VPADControlMotor(int32_t, uint32_t, uint32_t) { return 0; }
-void VPADStopMotor(int32_t) {}
+int32_t VPADControlMotor(int32_t channel, uint32_t pattern_ptr, uint32_t length) {
+    if (channel != 0) return kVpadNoController;
+    std::lock_guard lock(g_input_mutex);
+    if (pattern_ptr == 0 || length == 0) {
+        g_rumble[0] = {0.0f, 0.0f, 0};
+        return kVpadOk;
+    }
+    const uint32_t bits = std::min(length, 120u);
+    const uint32_t nbytes = (bits + 7u) / 8u;
+    const uint8_t* pat = guest<uint8_t>(pattern_ptr);
+    if (!pat) {
+        g_rumble[0] = {0.0f, 0.0f, 0};
+        return kVpadOk;
+    }
+    uint32_t ones = 0;
+    for (uint32_t i = 0; i < nbytes; ++i) {
+        ones += static_cast<uint32_t>(__builtin_popcount(pat[i]));
+    }
+    const float intensity = std::clamp(static_cast<float>(ones) / static_cast<float>(bits), 0.0f, 1.0f);
+    if (intensity <= 0.0f) {
+        g_rumble[0] = {0.0f, 0.0f, 0};
+    } else {
+        const uint64_t duration_ms = std::clamp<uint64_t>(static_cast<uint64_t>(bits) * 9u, 32u, 1100u);
+        g_rumble[0] = {intensity, intensity * 0.5f, rumble_now_ms() + duration_ms};
+    }
+    return kVpadOk;
+}
+void VPADStopMotor(int32_t channel) {
+    if (channel != 0) return;
+    std::lock_guard lock(g_input_mutex);
+    g_rumble[0] = {0.0f, 0.0f, 0};
+}
 
 // Touch coordinates come in raw; calibrated output is the 1280x720 screen (G143: the raw units VPADRead gives).
 void VPADGetTPCalibratedPoint(int32_t, TouchData* out, const TouchData* in) {
@@ -478,7 +518,15 @@ void WPADRead(int32_t, uint8_t* status) {
 int32_t WPADSetDataFormat(int32_t, uint32_t) { return kWpadNoController; }
 uint32_t WPADGetLatestIndexInBuf(int32_t) { return 0; }
 void WPADSetAutoSamplingBuf(int32_t, uint32_t, uint32_t) {}
-void WPADControlMotor(int32_t, uint32_t) {}
+void WPADControlMotor(int32_t channel, uint32_t command) {
+    if (channel < 0 || channel >= kProControllers) return;
+    std::lock_guard lock(g_input_mutex);
+    if (command != 0) {
+        g_rumble[1 + channel] = {0.65f, 0.35f, rumble_now_ms() + 250u};
+    } else {
+        g_rumble[1 + channel] = {0.0f, 0.0f, 0};
+    }
+}
 bool WPADIsMotorEnabled() { return true; }
 int32_t WPADEnableURCC(int32_t) { return 0; }
 void WPADDisconnect(int32_t) {}
@@ -528,6 +576,30 @@ bool take_select_chord() {
     return chord;
 }
 
+std::array<RumbleState, 1 + kProControllers> get_rumble_states() {
+    std::lock_guard lock(g_input_mutex);
+    return g_rumble;
+}
+
+void set_game_rumble(int32_t port, int32_t frames, float low, float high) {
+    if (port < 0 || port >= 1 + kProControllers) return;
+    std::lock_guard lock(g_input_mutex);
+    const float cl = std::clamp(low, 0.0f, 1.0f);
+    const float ch = std::clamp(high, 0.0f, 1.0f);
+    if (frames == 0 || (cl <= 0.01f && ch <= 0.01f)) {
+        g_rumble[static_cast<size_t>(port)] = {0.0f, 0.0f, 0};
+        return;
+    }
+    const uint64_t duration_ms =
+        frames < 0 ? 1000u : std::clamp<uint64_t>(static_cast<uint64_t>(frames) * 17u, 35u, 1500u);
+    g_rumble[static_cast<size_t>(port)] = {cl, ch, rumble_now_ms() + duration_ms};
+    if (g_rumble_logs < 16) {
+        ++g_rumble_logs;
+        std::fprintf(stderr, "ttt2: rumble: port=%d frames=%d low=%.2f high=%.2f (%llums)\n",
+                     port, frames, cl, ch, static_cast<unsigned long long>(duration_ms));
+    }
+}
+
 CAFE_EXPORT(vpad, VPADInit, VPADInit);
 CAFE_EXPORT(vpad, VPADRead, VPADRead);
 CAFE_EXPORT(vpad, VPADSetBtnRepeat, VPADSetBtnRepeat);
@@ -557,3 +629,26 @@ CAFE_EXPORT(padscore, WPADClampStick, WPADClampStick);
 CAFE_EXPORT(padscore, WPADClampTrigger, WPADClampTrigger);
 
 } // namespace cafe::os
+
+// Direct rumble hook (sub_03485924): called by the title's rumble controller (sub_0458B184,
+// lr=0x0458B604). Internally TTT2 drives two PS3-style motors:
+//   f13 = motor[0] (small/high-frequency motor, binary 0.0/1.0 pulse on PS3)
+//   f12 = motor[1] (large/low-frequency motor, continuous analog 0.0..1.0 curve)
+// before summing f1 = f13 + f12 for Wii U's single ERM motor.
+// On Switch HD Rumble we map f12 -> low band and f13 -> high band for faithful dual-band haptics.
+PPC_FUNC(sub_03485924_orig);
+PPC_FUNC(sub_03485924) {
+    const int32_t port = static_cast<int32_t>(ctx.r[4]);
+    const int32_t frames = static_cast<int32_t>(ctx.r[5]);
+    float low = 0.0f, high = 0.0f;
+    if (ctx.lr == 0x0458B604u) {
+        low = static_cast<float>(ctx.f[12].ps0);
+        high = static_cast<float>(ctx.f[13].ps0);
+    } else {
+        const float sum = static_cast<float>(ctx.f[1].ps0);
+        low = sum;
+        high = sum * 0.5f;
+    }
+    cafe::os::set_game_rumble(port, frames, low, high);
+    sub_03485924_orig(ctx, base);
+}

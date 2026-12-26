@@ -203,7 +203,7 @@ void value_text(int item, char* out, size_t size) {
 
 // G153: every change made from the menu goes to the log, with the wall clock (screenshots are named by it).
 void log_change(int item) {
-    char val[48];
+    char val[96];
     value_text(item, val, sizeof val);
     if (item == kSkipPS) { // G153 f: the hash is the renderer's next frame's: here it was the previous choice's (b18-1)
         const int k = debug_state().skip_ps.load(std::memory_order_relaxed);

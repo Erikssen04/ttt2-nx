@@ -15,6 +15,7 @@
 #include <functional>
 #include <cerrno>
 #include <cstring>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -419,17 +420,38 @@ void fs_stats_note(std::chrono::steady_clock::duration took, uint64_t bytes, con
 // again (G136: 1,613 of 6,332 entry reads were repeats, some entries 30 times; a 3.5 MB one costs 55-70 ms from the
 // SD). Exact reads only (archive, position, size), least recently used out first, 16 MiB per read at most.
 struct FsCache {
+    struct Key {
+        std::string archive;
+        uint64_t position = 0;
+        uint64_t size = 0;
+        bool operator==(const Key& o) const = default;
+    };
+    struct KeyHash {
+        size_t operator()(const Key& k) const noexcept {
+            size_t h = std::hash<std::string>{}(k.archive);
+            h ^= std::hash<uint64_t>{}(k.position) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint64_t>{}(k.size) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct Node {
+        Key key;
+        std::vector<uint8_t> data;
+    };
     std::mutex mutex;
     uint64_t budget = [] {
         const char* v = std::getenv("TTT2_NX_FS_CACHE");
         return (v ? std::strtoull(v, nullptr, 10) : 64ull) << 20;
     }();
-    uint64_t used = 0, tick = 0;
-    struct Entry {
-        std::vector<uint8_t> data;
-        uint64_t last = 0;
-    };
-    std::map<std::tuple<std::string, uint64_t, uint64_t>, Entry> entries;
+    uint64_t max_entry = [] {
+        const char* v = std::getenv("TTT2_NX_FS_CACHE_MAX_ENTRY_KB");
+        if (!v || !*v) return 4ull << 20; // default 4 MiB: protect hot menu/UI entries from huge stage reads
+        const uint64_t kb = std::strtoull(v, nullptr, 10);
+        return kb == 0 ? (16ull << 20) : (kb << 10);
+    }();
+    uint64_t used = 0;
+    std::list<Node> lru; // MRU front, LRU back
+    std::unordered_map<Key, std::list<Node>::iterator, KeyHash> index;
     bool logged = false;
 };
 FsCache& fs_cache() {
@@ -442,10 +464,10 @@ bool fs_cache_get(const std::string& archive, uint64_t position, uint64_t size, 
     if (c.budget == 0 || size == 0) return false;
     {
         std::lock_guard lock(c.mutex);
-        const auto it = c.entries.find({archive, position, size});
-        if (it == c.entries.end()) return false;
-        std::memcpy(buffer, it->second.data.data(), size);
-        it->second.last = ++c.tick;
+        const auto it = c.index.find(FsCache::Key{archive, position, size});
+        if (it == c.index.end()) return false;
+        std::memcpy(buffer, it->second->data.data(), size);
+        c.lru.splice(c.lru.begin(), c.lru, it->second);
     }
     FsStats& s = fs_stats();
     std::lock_guard lock(s.mutex);
@@ -456,32 +478,31 @@ bool fs_cache_get(const std::string& archive, uint64_t position, uint64_t size, 
 
 void fs_cache_put(const std::string& archive, uint64_t position, uint64_t size, const void* buffer) {
     FsCache& c = fs_cache();
-    if (c.budget == 0 || size == 0 || size > (16ull << 20) || size > c.budget) return;
+    if (c.budget == 0 || size == 0 || size > c.max_entry || size > c.budget) return;
     std::lock_guard lock(c.mutex);
     if (!c.logged) {
         c.logged = true;
-        std::fprintf(stderr, "ttt2: nx: fs: read cache on, %llu MiB (TTT2_NX_FS_CACHE)\n",
-                     static_cast<unsigned long long>(c.budget >> 20));
+        std::fprintf(stderr, "ttt2: nx: fs: read cache on, %llu MiB (max entry %llu KiB, O(1) LRU; TTT2_NX_FS_CACHE)\n",
+                     static_cast<unsigned long long>(c.budget >> 20),
+                     static_cast<unsigned long long>(c.max_entry >> 10));
     }
-    const auto key = std::make_tuple(archive, position, size);
-    if (c.entries.count(key)) return;
-    while (c.used + size > c.budget && !c.entries.empty()) {
-        auto oldest = c.entries.begin();
-        for (auto it = c.entries.begin(); it != c.entries.end(); ++it) {
-            if (it->second.last < oldest->second.last) oldest = it;
-        }
-        c.used -= oldest->second.data.size();
-        c.entries.erase(oldest);
+    FsCache::Key key{archive, position, size};
+    if (c.index.count(key)) return;
+    while (c.used + size > c.budget && !c.lru.empty()) {
+        auto last = std::prev(c.lru.end());
+        c.used -= last->data.size();
+        c.index.erase(last->key);
+        c.lru.pop_back();
     }
-    FsCache::Entry e;
+    std::vector<uint8_t> data;
     try {
-        e.data.assign(static_cast<const uint8_t*>(buffer), static_cast<const uint8_t*>(buffer) + size);
+        data.assign(static_cast<const uint8_t*>(buffer), static_cast<const uint8_t*>(buffer) + size);
     } catch (const std::bad_alloc&) {
         return; // (no memory for it: read from the SD next time)
     }
-    e.last = ++c.tick;
+    c.lru.push_front(FsCache::Node{key, std::move(data)});
+    c.index.emplace(std::move(key), c.lru.begin());
     c.used += size;
-    c.entries.emplace(key, std::move(e));
 }
 
 } // namespace

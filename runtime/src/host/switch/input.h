@@ -15,5 +15,7 @@ void input_poll();
 void input_set_own_check(std::function<bool(bool joined)> check);
 // Stops any active controller vibration (call before exit).
 void input_stop_rumble();
+// Requests the Switch Controller Support applet (1-4P pair / split Joy-Cons) on the next input poll.
+void input_request_controller_applet();
 
 } // namespace cafe::host::nx

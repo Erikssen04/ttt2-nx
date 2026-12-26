@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -31,18 +32,19 @@
 namespace cafe::host::nx {
 namespace {
 
-constexpr int kPads = 4;
+constexpr int kPads = 5; // No1-No4 (0..3) and Handheld (4) kept separate so Handheld + 4 pads never collide
 constexpr size_t kOwners = 1 + os::kProControllers; // the GamePad, then the Pro Controllers
 
 std::array<PadState, kPads> g_pads;
 bool g_ready = false;
+std::atomic<bool> g_applet_requested{false};
+int g_last_pad_mask = -1;
 std::function<bool(bool)> g_own_check;
 std::mutex g_check_mutex;
 
 bool g_own = false;
 std::array<std::optional<int>, kOwners> g_owners; // the pad that took each controller
 std::array<bool, kPads> g_plus_held{};
-std::chrono::steady_clock::time_point g_last_taken{};
 uint64_t g_diag_held = 0; // F2.5n: D-pad buttons held during the diagnostic combination (edges only)
 
 struct Map {
@@ -68,7 +70,7 @@ constexpr Map kButtons[] = {
 // quarter (padGetStickPos gives it as the Joy-Con is built). TTT2_NX_JOYCON_SIDEWAYS=0: off (as before).
 enum class Grip { kWhole, kLeft, kRight };
 bool g_sideways = true;
-std::array<int, kPads> g_grip_logged{-1, -1, -1, -1};
+std::array<int, kPads> g_grip_logged{-1, -1, -1, -1, -1};
 uint32_t g_sideways_lines = 0;
 
 Grip grip(const PadState& pad) {
@@ -298,10 +300,12 @@ void rumble_ensure_handles(int pad_idx, const PadState& pad) {
     HidNpadStyleTag tag = static_cast<HidNpadStyleTag>(0);
     s32 count = 0;
     const uint32_t style = padGetStyleSet(&pad);
-    if (pad_idx == 0 && pad.active_handheld) {
-        id = HidNpadIdType_Handheld;
-        tag = HidNpadStyleTag_NpadHandheld;
-        count = 2;
+    if (pad_idx == 4) {
+        if (pad.active_handheld) {
+            id = HidNpadIdType_Handheld;
+            tag = HidNpadStyleTag_NpadHandheld;
+            count = 2;
+        }
     } else {
         id = static_cast<HidNpadIdType>(HidNpadIdType_No1 + pad_idx);
         if (style & HidNpadStyleTag_NpadFullKey) {
@@ -346,15 +350,17 @@ void rumble_ensure_handles(int pad_idx, const PadState& pad) {
 } // namespace
 
 void input_init() {
-    padConfigureInput(kPads, HidNpadStyleSet_NpadStandard);
+    padConfigureInput(4, HidNpadStyleSet_NpadFullCtrl | HidNpadStyleTag_NpadJoyLeft |
+                             HidNpadStyleTag_NpadJoyRight | HidNpadStyleTag_NpadGc);
     // G198: single Joy-Cons are held sideways (for the system's controller screen too).
     if (const char* v = std::getenv("TTT2_NX_JOYCON_SIDEWAYS"); v && std::strcmp(v, "0") == 0) g_sideways = false;
     if (g_sideways) hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);
     std::fprintf(stderr, "ttt2: nx: single Joy-Cons (G198): %s\n", g_sideways ? "sideways" : "off (TTT2_NX_JOYCON_SIDEWAYS=0)");
-    padInitializeDefault(&g_pads[0]); // Npad 1 and handheld
+    padInitialize(&g_pads[0], HidNpadIdType_No1);
     padInitialize(&g_pads[1], HidNpadIdType_No2);
     padInitialize(&g_pads[2], HidNpadIdType_No3);
     padInitialize(&g_pads[3], HidNpadIdType_No4);
+    padInitialize(&g_pads[4], HidNpadIdType_Handheld);
     hidInitializeTouchScreen(); // G143 (PAINT)
     g_touch_ready = true;
     // G147 c: PAINT from the title's paint object (read_paint), see above.
@@ -378,6 +384,10 @@ void input_stop_rumble() {
     }
 }
 
+void input_request_controller_applet() {
+    g_applet_requested.store(true, std::memory_order_release);
+}
+
 void input_set_own_check(std::function<bool(bool)> check) {
     std::lock_guard lock(g_check_mutex);
     g_own_check = std::move(check);
@@ -385,6 +395,24 @@ void input_set_own_check(std::function<bool(bool)> check) {
 
 void input_poll() {
     if (!g_ready) return;
+    if (g_applet_requested.exchange(false, std::memory_order_acq_rel)) {
+        input_stop_rumble();
+        HidLaControllerSupportArg arg;
+        hidLaCreateControllerSupportArg(&arg);
+        arg.hdr.player_count_min = 1;
+        arg.hdr.player_count_max = 4;
+        arg.hdr.enable_take_over_connection = 1;
+        arg.hdr.enable_left_justify = 1;
+        arg.hdr.enable_permit_joy_dual = 1;
+        arg.hdr.enable_single_mode = 0;
+        HidLaControllerSupportResultInfo res{};
+        const Result rc = hidLaShowControllerSupportForSystem(&res, &arg, false);
+        if (g_sideways) hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);
+        std::fprintf(stderr, "ttt2: nx: controllers (4P): applet rc=0x%X players=%d selected=0x%X\n",
+                     rc, static_cast<int>(res.player_count), static_cast<unsigned>(res.selected_id));
+        g_plus_held = {};
+        g_grip_logged.fill(-1);
+    }
     std::array<os::GamepadState, kPads> states{};
     std::array<bool, kPads> present{};
     int count = 0;
@@ -518,7 +546,14 @@ void input_poll() {
         if (owner && !present[*owner]) owner.reset();
     }
     const auto now = std::chrono::steady_clock::now();
-    constexpr auto kSamePress = std::chrono::milliseconds(100);
+    int pad_mask = 0;
+    for (int i = 0; i < kPads; ++i) {
+        if (present[i]) pad_mask |= (1 << i);
+    }
+    if (pad_mask != g_last_pad_mask) {
+        g_last_pad_mask = pad_mask;
+        std::fprintf(stderr, "ttt2: nx: pads (4P): %d connected (mask 0x%X)\n", count, static_cast<unsigned>(pad_mask));
+    }
     for (int i = 0; i < kPads; ++i) {
         const bool plus = present[i] && (states[i].buttons & os::vpad::kPlus);
         const bool pressed = plus && !g_plus_held[i];
@@ -526,13 +561,16 @@ void input_poll() {
         if (!g_own || !pressed) continue;
         if (std::find(g_owners.begin(), g_owners.end(), i) != g_owners.end()) continue;
         const auto free = std::find(g_owners.begin(), g_owners.end(), std::nullopt);
-        if (free == g_owners.end() || now - g_last_taken < kSamePress) continue;
+        if (free == g_owners.end()) continue;
         *free = i;
-        g_last_taken = now;
+        std::fprintf(stderr, "ttt2: nx: players (4P): pad %d joined as P%zu\n",
+                     i + 1, static_cast<size_t>(free - g_owners.begin()) + 1);
     }
 
     os::GamepadState gamepad{};
     std::array<std::optional<os::GamepadState>, os::kProControllers> pro{};
+    std::array<int, kOwners> fixed_slot_to_pad;
+    fixed_slot_to_pad.fill(-1);
     // G202: what drives each of the title's controllers (the GamePad = P1, Pro 1-3 = P2-P4), for the Joy-Con profiles.
     std::array<SlotGrip, 4> slots;
     slots.fill(SlotGrip::kNone);
@@ -540,18 +578,21 @@ void input_poll() {
         if (slot < slots.size() && slots[slot] == SlotGrip::kNone)
             slots[slot] = grips[static_cast<size_t>(pad)] == Grip::kWhole ? SlotGrip::kWhole : SlotGrip::kJoyCon;
     };
-    // G200: outside the modes for several players, each pad is its own controller by the console's order (before,
-    // every pad merged into the GamePad, so in the menus' CONTROLLER SETUP pad 2's + was P1's and P2's panel never
-    // opened; user, g199d). Pad 1 is the GamePad (the first present pad if pad 1 is missing), pads 2-4 Pro 1-3.
+    // G200 + 4P: outside the modes for several players, pack all present pads sequentially without gaps
+    // so P1-P4 (GamePad + Pro 1-3) always map cleanly even when Handheld or a wireless slot is absent.
     if (!g_own) {
-        int first = -1;
-        for (int i = 0; i < kPads && first < 0; ++i) {
-            if (present[i]) first = i;
-        }
-        for (int i = 0; i < kPads; ++i) {
+        size_t slot = 0;
+        for (int i = 0; i < kPads && slot < kOwners; ++i) {
             if (!present[i]) continue;
-            if (i == first) gamepad = states[i], drives(0, i);
-            else if (i >= 1 && static_cast<size_t>(i - 1) < pro.size()) pro[static_cast<size_t>(i - 1)] = states[i], drives(static_cast<size_t>(i), i);
+            fixed_slot_to_pad[slot] = i;
+            if (slot == 0) {
+                gamepad = states[i];
+                drives(0, i);
+            } else if (slot - 1 < pro.size()) {
+                pro[slot - 1] = states[i];
+                drives(slot, i);
+            }
+            ++slot;
         }
     }
     for (int i = 0; i < kPads && g_own; ++i) {
@@ -603,17 +644,13 @@ void input_poll() {
         std::array<float, kPads> pad_high{};
         if (g_rumble_enabled && !menu_open) {
             const auto rumble = os::get_rumble_states();
-            int first = -1;
-            for (int i = 0; i < kPads && first < 0; ++i) {
-                if (present[i]) first = i;
-            }
             for (size_t s = 0; s < rumble.size(); ++s) {
                 if ((rumble[s].low <= 0.0f && rumble[s].high <= 0.0f) || now_ms >= rumble[s].expire_ms) continue;
                 int target_pad = -1;
                 if (g_own) {
                     if (s < g_owners.size() && g_owners[s]) target_pad = *g_owners[s];
                 } else {
-                    target_pad = (s == 0) ? first : static_cast<int>(s);
+                    if (s < fixed_slot_to_pad.size()) target_pad = fixed_slot_to_pad[s];
                 }
                 if (target_pad >= 0 && target_pad < kPads && present[target_pad]) {
                     // Smooth fade-out over the last 35 ms so short hits feel crisp instead of buzzing.

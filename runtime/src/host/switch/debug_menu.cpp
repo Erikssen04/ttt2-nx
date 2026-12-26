@@ -1,4 +1,5 @@
 #include "host/switch/debug_menu.h"
+#include "host/switch/input.h"
 
 #include <switch.h>
 
@@ -215,14 +216,14 @@ void log_change(int item) {
     std::fprintf(stderr, "ttt2: live: %s %s = %s\n", when, kLabels[item], val);
 }
 
-// G204: the quick menu's rows (the player's: resolution, HUD, shadows, effects) and, last, the way to the full menu.
-enum QuickItem : int { qRes, qShadows, qFxaa, qBloom, qDof, qShafts, qHaze, qWeather, qHud, qFull, kQuickItems };
+// G204: the quick menu's rows (the player's: resolution, HUD, shadows, effects, controllers) and, last, the way to the full menu.
+enum QuickItem : int { qRes, qShadows, qFxaa, qBloom, qDof, qShafts, qHaze, qWeather, qHud, qControllers, qFull, kQuickItems };
 constexpr const char* kQuickLabels[kQuickItems] = {
     "Resolution", "Shadows", "FXAA (anti-aliasing)", "Bloom / glare", "Depth of field", "Light shafts", "Heat haze",
-    "Weather / particles", "Performance HUD", "Full debug menu",
+    "Weather / particles", "Performance HUD", "Controllers (1-4P)", "Full debug menu",
 };
 // The full menu's row with the same switch (value_text, log_change); -1: none.
-constexpr int kQuickAsFull[kQuickItems] = {kRes, kShadows, kFxaa, kBloom, kDof, kShafts, -1, kWeather, kHud, -1};
+constexpr int kQuickAsFull[kQuickItems] = {kRes, kShadows, kFxaa, kBloom, kDof, kShafts, -1, kWeather, kHud, -1, -1};
 
 int quick_items() {
     return debug_state().debug_menu_allowed.load(std::memory_order_relaxed) ? kQuickItems : kQuickItems - 1;
@@ -231,6 +232,7 @@ int quick_items() {
 void quick_value(int item, char* out, size_t size) {
     const auto& st = debug_state();
     if (item == qHaze) std::snprintf(out, size, "%s", on_off(st.heat_haze_enabled));
+    else if (item == qControllers) std::snprintf(out, size, "A: pair/split");
     else if (item == qFull) std::snprintf(out, size, "A: open");
     else value_text(kQuickAsFull[item], out, size);
 }
@@ -271,12 +273,19 @@ bool quick_input(uint64_t pressed) {
         case qHaze: flip(st.heat_haze_enabled); break;
         case qWeather: flip(st.weather_enabled); break;
         case qHud: flip(st.hud_enabled); break;
+        case qControllers:
+            if (pressed & HidNpadButton_A) {
+                st.menu_open.store(false, std::memory_order_relaxed);
+                st.quick_open.store(false, std::memory_order_relaxed);
+                input_request_controller_applet();
+            }
+            break;
         case qFull:
             if (pressed & HidNpadButton_A) st.quick_open.store(false, std::memory_order_relaxed); // the full menu, same R3
             break;
         default: break;
         }
-        if (cur != qFull) quick_log(cur);
+        if (cur != qFull && cur != qControllers) quick_log(cur);
     }
     if (pressed) st.dirty_gen.fetch_add(1, std::memory_order_relaxed);
     return true;

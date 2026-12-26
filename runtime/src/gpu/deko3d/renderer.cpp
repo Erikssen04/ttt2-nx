@@ -807,6 +807,8 @@ struct Texture {
     };
     std::vector<AliasView> aliases;
     uint64_t pending_copy_seq = 0; // G1: full_barrier_seq_ when last written by copy/upload
+    uint64_t last_bound_sub = 0;         // submission number when last bound for a draw
+    uint64_t last_bound_barrier_seq = 0; // full_barrier_seq_ when last bound for a draw
 };
 
 // F2.5d: where a bound texture came from.
@@ -1002,6 +1004,7 @@ private:
     bool descriptors_written_ = false; // since the last descriptor cache invalidation
     bool uploads_pending_ = false;     // copies into textures since the last barrier
     bool lazy_barrier_ = false;        // G1: defer DkBarrier_Full until a draw/copy/clear touches the image
+    bool smart_tex_barrier_ = true;    // skip DkBarrier_Full when overwriting an idle texture (TTT2_NX_SMART_TEX_BARRIER)
     uint64_t full_barrier_seq_ = 1;    // G1: incremented on every DkBarrier_Full
     void mark_copy(const Target* t) {
         if (t != nullptr) const_cast<Target*>(t)->pending_copy_seq = full_barrier_seq_;
@@ -1707,6 +1710,10 @@ DkRenderer::DkRenderer() {
     skip_inert_ = env_on("TTT2_NX_SKIP_INERT"); // G159 (C5)
     if (const char* v = std::getenv("TTT2_NX_LAZY_BARRIER"); v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0))
         lazy_barrier_ = true;
+    if (const char* v = std::getenv("TTT2_NX_SMART_TEX_BARRIER"); v && std::strcmp(v, "0") == 0)
+        smart_tex_barrier_ = false;
+    std::fprintf(stderr, "ttt2: deko3d: smart texture overwrite barrier (TTT2_NX_SMART_TEX_BARRIER): %s\n",
+                 smart_tex_barrier_ ? "on" : "off");
     // G159 (C1): on by default since G160 (b22-2: 0 of ~470 checked copies different, ~4.5x less time); =0 turns it off.
     bool fast_copysurf = true;
     if (const char* v = std::getenv("TTT2_NX_FAST_COPYSURF"); v && std::strcmp(v, "0") == 0) fast_copysurf = false;
@@ -4424,8 +4431,15 @@ bool DkRenderer::load_texture(Texture& t, const TexResource& r) {
             td_bytes_[k] += bytes;
         }
         DkCmdBuf c = cmd();
-        if (in_use && level == 0) nx_barrier(c, DkBarrier_Full, 0);
-        else if (level == 0) flush_pending_copy(c, &t);
+        if (in_use && level == 0) {
+            const bool busy = !smart_tex_barrier_ ||
+                              (t.last_bound_sub > completed_.load(std::memory_order_acquire) &&
+                               t.last_bound_barrier_seq == full_barrier_seq_);
+            if (busy) nx_barrier(c, DkBarrier_Full, 0);
+            else flush_pending_copy(c, &t);
+        } else if (level == 0) {
+            flush_pending_copy(c, &t);
+        }
         DkImageView v;
         dkImageViewDefaults(&v, &t.image);
         v.mipLevelOffset = static_cast<uint8_t>(level);
@@ -4468,7 +4482,7 @@ uint32_t DkRenderer::texture_handle(const uint32_t words[7]) {
     else if (t->copied_from != nullptr && !t->loaded) path = t->f.compressed ? kPathBlocks : kPathCopy;
     if (t->last_path != kPathNone && (t->last_handle != h || t->last_path != path)) {
         ++tex_flips_;
-        if (tex_flips_reported_ < 400) { // b10: 120 -> 400 (the end of an Arcade run was cut off)
+        if (tex_reports_ && tex_flips_reported_ < 400) { // b10: 120 -> 400; gated behind TTT2_NX_TEX_REPORTS
             ++tex_flips_reported_;
             const TexResource r = decode_resource(words);
             std::fprintf(stderr,
@@ -4478,6 +4492,10 @@ uint32_t DkRenderer::texture_handle(const uint32_t words[7]) {
                          static_cast<unsigned long long>(t->last_frame), kPathNames[t->last_path], t->last_handle,
                          kPathNames[path], h);
         }
+    }
+    if (h != 0) {
+        t->last_bound_sub = submitted_ + 1;
+        t->last_bound_barrier_seq = full_barrier_seq_;
     }
     t->last_handle = h;
     t->last_path = path;

@@ -15,6 +15,7 @@
 #include <functional>
 #include <cerrno>
 #include <cstring>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -42,8 +43,41 @@ std::mutex g_mutex;
 // Archives served with entries replaced or added (set_archive_entries), by
 // the relative path without extension, lower case: the entries asked for so
 // far, and the archive rebuilt with them.
-std::map<std::string, std::map<uint32_t, std::vector<uint8_t>>> g_overlay_entries;
+std::map<std::string, std::map<uint32_t, std::shared_ptr<const title::archive::Source>>> g_overlay_entries;
 std::map<std::string, std::shared_ptr<const title::archive::Rebuilt>> g_overlays;
+
+// Recently made lazy archive entries (LRU, capped for Switch memory headroom).
+constexpr uint64_t kMadeLimit = 32ull << 20;
+struct Made {
+    const title::archive::Source* entry = nullptr;
+    std::shared_ptr<const std::vector<uint8_t>> stored;
+};
+std::recursive_mutex g_made_mutex; // making an entry may read another archive's made entry
+std::list<Made> g_made;            // newest first
+
+std::shared_ptr<const std::vector<uint8_t>> made_entry(const title::archive::Source& entry) {
+    std::lock_guard lock(g_made_mutex);
+    for (auto it = g_made.begin(); it != g_made.end(); ++it) {
+        if (it->entry != &entry) continue;
+        g_made.splice(g_made.begin(), g_made, it);
+        return g_made.front().stored;
+    }
+    auto bytes = entry.make();
+    if (!bytes || bytes->size() != entry.size) {
+        static bool told = false;
+        if (!told) std::fprintf(stderr, "ttt2: warning: an added archive entry could not be read again (a file of a character pack changed or went away?)\n");
+        told = true;
+        return nullptr;
+    }
+    auto stored = std::make_shared<const std::vector<uint8_t>>(std::move(*bytes));
+    g_made.push_front(Made{&entry, stored});
+    uint64_t kept = 0;
+    for (auto it = g_made.begin(); it != g_made.end();) {
+        kept += it->stored->size();
+        it = kept > kMadeLimit && it != g_made.begin() ? g_made.erase(it) : std::next(it);
+    }
+    return stored;
+}
 
 struct File {
     bool archive = false;
@@ -419,17 +453,38 @@ void fs_stats_note(std::chrono::steady_clock::duration took, uint64_t bytes, con
 // again (G136: 1,613 of 6,332 entry reads were repeats, some entries 30 times; a 3.5 MB one costs 55-70 ms from the
 // SD). Exact reads only (archive, position, size), least recently used out first, 16 MiB per read at most.
 struct FsCache {
+    struct Key {
+        std::string archive;
+        uint64_t position = 0;
+        uint64_t size = 0;
+        bool operator==(const Key& o) const = default;
+    };
+    struct KeyHash {
+        size_t operator()(const Key& k) const noexcept {
+            size_t h = std::hash<std::string>{}(k.archive);
+            h ^= std::hash<uint64_t>{}(k.position) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint64_t>{}(k.size) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct Node {
+        Key key;
+        std::vector<uint8_t> data;
+    };
     std::mutex mutex;
     uint64_t budget = [] {
         const char* v = std::getenv("TTT2_NX_FS_CACHE");
-        return (v ? std::strtoull(v, nullptr, 10) : 64ull) << 20;
+        return (v ? std::strtoull(v, nullptr, 10) : 128ull) << 20;
     }();
-    uint64_t used = 0, tick = 0;
-    struct Entry {
-        std::vector<uint8_t> data;
-        uint64_t last = 0;
-    };
-    std::map<std::tuple<std::string, uint64_t, uint64_t>, Entry> entries;
+    uint64_t max_entry = [] {
+        const char* v = std::getenv("TTT2_NX_FS_CACHE_MAX_ENTRY_KB");
+        if (!v || !*v) return 16ull << 20; // default 16 MiB: keeps data028 (12.1 MiB) and data007 (5.4 MiB) cached
+        const uint64_t kb = std::strtoull(v, nullptr, 10);
+        return kb == 0 ? (16ull << 20) : (kb << 10);
+    }();
+    uint64_t used = 0;
+    std::list<Node> lru; // MRU front, LRU back
+    std::unordered_map<Key, std::list<Node>::iterator, KeyHash> index;
     bool logged = false;
 };
 FsCache& fs_cache() {
@@ -442,10 +497,10 @@ bool fs_cache_get(const std::string& archive, uint64_t position, uint64_t size, 
     if (c.budget == 0 || size == 0) return false;
     {
         std::lock_guard lock(c.mutex);
-        const auto it = c.entries.find({archive, position, size});
-        if (it == c.entries.end()) return false;
-        std::memcpy(buffer, it->second.data.data(), size);
-        it->second.last = ++c.tick;
+        const auto it = c.index.find(FsCache::Key{archive, position, size});
+        if (it == c.index.end()) return false;
+        std::memcpy(buffer, it->second->data.data(), size);
+        c.lru.splice(c.lru.begin(), c.lru, it->second);
     }
     FsStats& s = fs_stats();
     std::lock_guard lock(s.mutex);
@@ -456,32 +511,31 @@ bool fs_cache_get(const std::string& archive, uint64_t position, uint64_t size, 
 
 void fs_cache_put(const std::string& archive, uint64_t position, uint64_t size, const void* buffer) {
     FsCache& c = fs_cache();
-    if (c.budget == 0 || size == 0 || size > (16ull << 20) || size > c.budget) return;
+    if (c.budget == 0 || size == 0 || size > c.max_entry || size > c.budget) return;
     std::lock_guard lock(c.mutex);
     if (!c.logged) {
         c.logged = true;
-        std::fprintf(stderr, "ttt2: nx: fs: read cache on, %llu MiB (TTT2_NX_FS_CACHE)\n",
-                     static_cast<unsigned long long>(c.budget >> 20));
+        std::fprintf(stderr, "ttt2: nx: fs: read cache on, %llu MiB (max entry %llu KiB, O(1) LRU; TTT2_NX_FS_CACHE)\n",
+                     static_cast<unsigned long long>(c.budget >> 20),
+                     static_cast<unsigned long long>(c.max_entry >> 10));
     }
-    const auto key = std::make_tuple(archive, position, size);
-    if (c.entries.count(key)) return;
-    while (c.used + size > c.budget && !c.entries.empty()) {
-        auto oldest = c.entries.begin();
-        for (auto it = c.entries.begin(); it != c.entries.end(); ++it) {
-            if (it->second.last < oldest->second.last) oldest = it;
-        }
-        c.used -= oldest->second.data.size();
-        c.entries.erase(oldest);
+    FsCache::Key key{archive, position, size};
+    if (c.index.count(key)) return;
+    while (c.used + size > c.budget && !c.lru.empty()) {
+        auto last = std::prev(c.lru.end());
+        c.used -= last->data.size();
+        c.index.erase(last->key);
+        c.lru.pop_back();
     }
-    FsCache::Entry e;
+    std::vector<uint8_t> data;
     try {
-        e.data.assign(static_cast<const uint8_t*>(buffer), static_cast<const uint8_t*>(buffer) + size);
+        data.assign(static_cast<const uint8_t*>(buffer), static_cast<const uint8_t*>(buffer) + size);
     } catch (const std::bad_alloc&) {
         return; // (no memory for it: read from the SD next time)
     }
-    e.last = ++c.tick;
+    c.lru.push_front(FsCache::Node{key, std::move(data)});
+    c.index.emplace(std::move(key), c.lru.begin());
     c.used += size;
-    c.entries.emplace(key, std::move(e));
 }
 
 } // namespace
@@ -491,18 +545,38 @@ void watch_entry_reads(std::function<void(uint32_t)> reader) {
     g_entry_readers.push_back(std::move(reader));
 }
 
-bool set_archive_entries(const std::string& archive, const std::map<uint32_t, std::vector<uint8_t>>& stored) {
-    std::lock_guard lock(g_mutex);
-    const auto ofs = read_underlying(archive + ".ofs", UINT64_MAX);
-    const auto header = read_underlying(archive + ".bin", title::archive::kPayload);
-    if (!ofs || !header) return false;
-    std::map<uint32_t, std::vector<uint8_t>> entries = g_overlay_entries[lower(archive)];
-    for (const auto& [hash, data] : stored) entries[hash] = data;
-    auto rebuilt = title::archive::rebuild(*ofs, *header, entries);
-    if (!rebuilt) return false;
-    g_overlay_entries[lower(archive)] = std::move(entries);
-    g_overlays[lower(archive)] = std::make_shared<const title::archive::Rebuilt>(std::move(*rebuilt));
+bool set_archive_entries(const std::string& archive, std::map<uint32_t, ArchiveEntry> added) {
+    {
+        std::lock_guard lock(g_mutex);
+        const auto ofs = read_underlying(archive + ".ofs", UINT64_MAX);
+        const auto header = read_underlying(archive + ".bin", title::archive::kPayload);
+        if (!ofs || !header) return false;
+        auto entries = g_overlay_entries[lower(archive)];
+        for (auto& [hash, entry] : added) {
+            auto source = std::make_shared<title::archive::Source>();
+            if (entry.make) {
+                source->size = entry.size;
+                source->make = std::move(entry.make);
+            } else {
+                entry.stored.shrink_to_fit();
+                *source = title::archive::held(std::move(entry.stored));
+            }
+            entries[hash] = std::move(source);
+        }
+        auto rebuilt = title::archive::rebuild(*ofs, *header, entries);
+        if (!rebuilt) return false;
+        g_overlay_entries[lower(archive)] = std::move(entries);
+        g_overlays[lower(archive)] = std::make_shared<const title::archive::Rebuilt>(std::move(*rebuilt));
+    }
+    std::lock_guard lock(g_made_mutex);
+    g_made.clear();
     return true;
+}
+
+bool set_archive_entries(const std::string& archive, const std::map<uint32_t, std::vector<uint8_t>>& stored) {
+    std::map<uint32_t, ArchiveEntry> entries;
+    for (const auto& [hash, data] : stored) entries[hash].stored = data;
+    return set_archive_entries(archive, std::move(entries));
 }
 
 void open_game(const fs::path& source) {
@@ -635,14 +709,21 @@ Status read_file(int32_t handle, void* buffer, uint64_t size, std::optional<uint
             transferred = want;
         } else if (file.overlay) {
             auto* out = static_cast<uint8_t*>(buffer);
-            for (const title::archive::Piece& piece : file.overlay->bin) {
+            const auto& pieces = file.overlay->bin; // in the order of `at`, end to end
+            auto piece = std::upper_bound(pieces.begin(), pieces.end(), file.position,
+                                          [](uint64_t at, const title::archive::Piece& p) { return at < p.at; });
+            if (piece != pieces.begin()) --piece;
+            for (; piece != pieces.end() && transferred < want; ++piece) {
                 const uint64_t at = file.position + transferred;
-                if (transferred >= want) break;
-                if (piece.at + piece.size <= at || piece.at > at) continue;
-                const uint64_t n = std::min(want - transferred, piece.at + piece.size - at);
-                if (piece.data) {
-                    std::memcpy(out + transferred, piece.data->data() + (at - piece.at), n);
-                } else if (read_underlying(file, piece.source + (at - piece.at), n, out + transferred) != n) {
+                if (piece->at + piece->size <= at || piece->at > at) continue;
+                const uint64_t n = std::min(want - transferred, piece->at + piece->size - at);
+                if (piece->entry) { // an entry's bytes, held or made now; its padding and what cannot be made: zeros
+                    const auto data = piece->entry->data ? piece->entry->data : made_entry(*piece->entry);
+                    const uint64_t from = at - piece->at, have = data ? data->size() : 0;
+                    const uint64_t copied = from < have ? std::min(n, have - from) : 0;
+                    if (copied != 0) std::memcpy(out + transferred, data->data() + from, copied);
+                    std::memset(out + transferred + copied, 0, n - copied);
+                } else if (read_underlying(file, piece->source + (at - piece->at), n, out + transferred) != n) {
                     break;
                 }
                 transferred += n;

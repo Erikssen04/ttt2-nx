@@ -105,6 +105,7 @@
 #include "nx_st_probe_vs_dksh.h"
 #include "nx_st_tex_fs_dksh.h"
 #include "nx_fxaa_fs_dksh.h"
+#include "nx_gsr1_fs_dksh.h"
 #include "nx_st_solid_fs_dksh.h"
 #include "nx_st_tri_vs_dksh.h"
 
@@ -807,6 +808,8 @@ struct Texture {
     };
     std::vector<AliasView> aliases;
     uint64_t pending_copy_seq = 0; // G1: full_barrier_seq_ when last written by copy/upload
+    uint64_t last_bound_sub = 0;         // submission number when last bound for a draw
+    uint64_t last_bound_barrier_seq = 0; // full_barrier_seq_ when last bound for a draw
 };
 
 // F2.5d: where a bound texture came from.
@@ -1002,6 +1005,7 @@ private:
     bool descriptors_written_ = false; // since the last descriptor cache invalidation
     bool uploads_pending_ = false;     // copies into textures since the last barrier
     bool lazy_barrier_ = false;        // G1: defer DkBarrier_Full until a draw/copy/clear touches the image
+    bool smart_tex_barrier_ = true;    // skip DkBarrier_Full when overwriting an idle texture (TTT2_NX_SMART_TEX_BARRIER)
     uint64_t full_barrier_seq_ = 1;    // G1: incremented on every DkBarrier_Full
     void mark_copy(const Target* t) {
         if (t != nullptr) const_cast<Target*>(t)->pending_copy_seq = full_barrier_seq_;
@@ -1379,6 +1383,8 @@ private:
     DkShader st_tri_vs_, st_solid_fs_, st_guest_vs_, st_guest_fs_, st_probe_vs_, st_tex_fs_;
     DkShader fxaa_fs_{};
     bool fxaa_ready_ = false;
+    DkShader gsr1_fs_{};
+    bool gsr1_ready_ = false;
     uint32_t fxaa_sampler_ = 0;
     // F2.3g (g): what the CPU expects the probe to read (same layout as st_probe_vs.glsl), from the replayed draw.
     uint32_t probe_cpu_[kProbeVec4s * 4] = {};
@@ -1707,6 +1713,10 @@ DkRenderer::DkRenderer() {
     skip_inert_ = env_on("TTT2_NX_SKIP_INERT"); // G159 (C5)
     if (const char* v = std::getenv("TTT2_NX_LAZY_BARRIER"); v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0))
         lazy_barrier_ = true;
+    if (const char* v = std::getenv("TTT2_NX_SMART_TEX_BARRIER"); v && std::strcmp(v, "0") == 0)
+        smart_tex_barrier_ = false;
+    std::fprintf(stderr, "ttt2: deko3d: smart texture overwrite barrier (TTT2_NX_SMART_TEX_BARRIER): %s\n",
+                 smart_tex_barrier_ ? "on" : "off");
     // G159 (C1): on by default since G160 (b22-2: 0 of ~470 checked copies different, ~4.5x less time); =0 turns it off.
     bool fast_copysurf = true;
     if (const char* v = std::getenv("TTT2_NX_FAST_COPYSURF"); v && std::strcmp(v, "0") == 0) fast_copysurf = false;
@@ -1750,6 +1760,7 @@ DkRenderer::DkRenderer() {
     }
     const bool tri_vs_ok = load_embedded(st_tri_vs_, nx_st_tri_vs_dksh, nx_st_tri_vs_dksh_size);
     const bool fxaa_fs_ok = load_embedded(fxaa_fs_, nx_fxaa_fs_dksh, nx_fxaa_fs_dksh_size);
+    const bool gsr1_fs_ok = load_embedded(gsr1_fs_, nx_gsr1_fs_dksh, nx_gsr1_fs_dksh_size);
     if (gpu_check_) { // (first in the code memory: no other shader ran or was prefetched before them)
         selftest_ok_ = tri_vs_ok &&
                        load_embedded(st_solid_fs_, nx_st_solid_fs_dksh, nx_st_solid_fs_dksh_size) &&
@@ -1812,6 +1823,7 @@ DkRenderer::DkRenderer() {
             fxaa_sampler_ = sampler_descriptors_++;
             std::memcpy(base + kSamplerDescriptorsAt + fxaa_sampler_ * kDescriptorBytes, &fx_sd, sizeof fx_sd);
             fxaa_ready_ = true;
+            gsr1_ready_ = gsr1_fs_ok;
         }
         DkCmdBuf c = cmd(); // (binds the descriptor sets)
         DkImageView target;
@@ -4424,8 +4436,15 @@ bool DkRenderer::load_texture(Texture& t, const TexResource& r) {
             td_bytes_[k] += bytes;
         }
         DkCmdBuf c = cmd();
-        if (in_use && level == 0) nx_barrier(c, DkBarrier_Full, 0);
-        else if (level == 0) flush_pending_copy(c, &t);
+        if (in_use && level == 0) {
+            const bool busy = !smart_tex_barrier_ ||
+                              (t.last_bound_sub > completed_.load(std::memory_order_acquire) &&
+                               t.last_bound_barrier_seq == full_barrier_seq_);
+            if (busy) nx_barrier(c, DkBarrier_Full, 0);
+            else flush_pending_copy(c, &t);
+        } else if (level == 0) {
+            flush_pending_copy(c, &t);
+        }
         DkImageView v;
         dkImageViewDefaults(&v, &t.image);
         v.mipLevelOffset = static_cast<uint8_t>(level);
@@ -4468,7 +4487,7 @@ uint32_t DkRenderer::texture_handle(const uint32_t words[7]) {
     else if (t->copied_from != nullptr && !t->loaded) path = t->f.compressed ? kPathBlocks : kPathCopy;
     if (t->last_path != kPathNone && (t->last_handle != h || t->last_path != path)) {
         ++tex_flips_;
-        if (tex_flips_reported_ < 400) { // b10: 120 -> 400 (the end of an Arcade run was cut off)
+        if (tex_reports_ && tex_flips_reported_ < 400) { // b10: 120 -> 400; gated behind TTT2_NX_TEX_REPORTS
             ++tex_flips_reported_;
             const TexResource r = decode_resource(words);
             std::fprintf(stderr,
@@ -4478,6 +4497,10 @@ uint32_t DkRenderer::texture_handle(const uint32_t words[7]) {
                          static_cast<unsigned long long>(t->last_frame), kPathNames[t->last_path], t->last_handle,
                          kPathNames[path], h);
         }
+    }
+    if (h != 0) {
+        t->last_bound_sub = submitted_ + 1;
+        t->last_bound_barrier_seq = full_barrier_seq_;
     }
     t->last_handle = h;
     t->last_path = path;
@@ -5981,10 +6004,16 @@ void DkRenderer::present(bool check) {
     if (scan_valid_) {
         if (scan_direct_ && scan_source_ != nullptr && !scan_source_->evicted) {
             flush_pending_copy(c, scan_source_);
-            if (fxaa_ready_ && host::nx::debug_state().fxaa.load(std::memory_order_relaxed)) {
-                struct FxaaParams {
+            const bool want_gsr1 =
+                gsr1_ready_ && host::nx::debug_state().gsr1.load(std::memory_order_relaxed) &&
+                (scan_src_rect_.width < kScreenWidth || scan_src_rect_.height < kScreenHeight);
+            const bool want_fxaa =
+                !want_gsr1 && fxaa_ready_ && host::nx::debug_state().fxaa.load(std::memory_order_relaxed);
+            if (want_gsr1 || want_fxaa) {
+                struct PresentParams {
                     float inv_src_x, inv_src_y, inv_dst_x, inv_dst_y;
                     float rect_x, rect_y, rect_w, rect_h;
+                    float src_w, src_h, pad0, pad1;
                 } params{
                     1.0f / static_cast<float>(scan_source_->img_w),
                     1.0f / static_cast<float>(scan_source_->img_h),
@@ -5994,6 +6023,10 @@ void DkRenderer::present(bool check) {
                     static_cast<float>(scan_src_rect_.y) / static_cast<float>(scan_source_->img_h),
                     static_cast<float>(scan_src_rect_.width) / static_cast<float>(scan_source_->img_w),
                     static_cast<float>(scan_src_rect_.height) / static_cast<float>(scan_source_->img_h),
+                    static_cast<float>(scan_source_->img_w),
+                    static_cast<float>(scan_source_->img_h),
+                    0.0f,
+                    0.0f,
                 };
                 DkGpuAddr params_gpu = 0;
                 if (uint8_t* p = arena(sizeof params, DK_UNIFORM_BUF_ALIGNMENT, params_gpu)) {
@@ -6032,7 +6065,7 @@ void DkRenderer::present(bool check) {
                     ds.depthTestEnable = false;
                     ds.depthWriteEnable = false;
                     dkCmdBufBindDepthStencilState(c, &ds);
-                    const DkShader* stages[2] = {&st_tri_vs_, &fxaa_fs_};
+                    const DkShader* stages[2] = {&st_tri_vs_, want_gsr1 ? &gsr1_fs_ : &fxaa_fs_};
                     dkCmdBufBindShaders(c, DkStageFlag_GraphicsMask, stages, 2);
                     const DkResHandle tex_h = dkMakeTextureHandle(scan_source_->fxaa_descriptor, fxaa_sampler_);
                     dkCmdBufBindTextures(c, DkStage_Fragment, 0, &tex_h, 1);

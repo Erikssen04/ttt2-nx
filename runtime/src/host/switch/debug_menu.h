@@ -101,9 +101,10 @@ struct DebugState {
     std::atomic<bool> skip_inert{false};         // G159 C5: TTT2_NX_SKIP_INERT (draws that write nothing)
     std::atomic<bool> lazy_barrier{false};        // G183 G1: TTT2_NX_LAZY_BARRIER (defer DkBarrier_Full until resource used)
     std::atomic<bool> fxaa{false};               // G183 AA: TTT2_NX_FXAA (single-pass FXAA in present)
+    std::atomic<bool> gsr1{false};               // Snapdragon GSR 1 single-pass spatial upscaler in present()
     std::atomic<bool> native_find{true};         // G161: TTT2_NX_NATIVE_FIND (sub_08D27390 in native, nx_hot_funcs.cpp); on since G163 (b23-1: 1000 console hotchecks, 0 bad)
-    std::atomic<bool> native_eval{false};        // G163: TTT2_NX_NATIVE_EVAL (sub_089BA02C/sub_089B9EA4 in native)
-    std::atomic<bool> leaf_inline{false};        // G163: TTT2_NX_LEAF_INLINE (one-instruction virtual callees run in line)
+    std::atomic<bool> native_eval{true};         // G163: TTT2_NX_NATIVE_EVAL (sub_089BA02C/sub_089B9EA4 in native)
+    std::atomic<bool> leaf_inline{true};         // G163: TTT2_NX_LEAF_INLINE (one-instruction virtual callees run in line)
     // G153: skip the draws of the k-th distinct PS seen since this was turned on (0: off). It runs the live draw
     // diagnostic's category 8 (all draws, diag.h); the ZL + R3 diagnostic, when on, wins. Published by the renderer:
     // how many PS it has seen, the chosen one's key and the draws skipped (cumulative).

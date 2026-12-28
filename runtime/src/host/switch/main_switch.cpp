@@ -84,6 +84,9 @@ void open_log() {
                "\n==================== NEW SESSION %s ====================\n",
                when);
   std::fflush(stderr);
+}
+
+void start_log_flusher() {
   // G185a: flush buffered log every 5 s without fsync() every 2 s (periodic
   // fsync() stalls Switch SD/FAT32 reads and _flockfile(stderr) for 50-500 ms).
   // Set TTT2_NX_LOG_FSYNC=1 to restore 2 s fsync if debugging hard hangs.
@@ -130,7 +133,8 @@ struct GameKey {
 };
 constexpr GameKey kGameKeys[] = {
     {"Resolution", "TTT2_NX_RES", false},     {"Shadows", "TTT2_NX_SHADOWS", false},
-    {"FXAA", "TTT2_NX_FXAA", true},           {"Bloom", "TTT2_NX_BLOOM", true},
+    {"FXAA", "TTT2_NX_FXAA", true},           {"GSR1", "TTT2_NX_GSR1", true},
+    {"Bloom", "TTT2_NX_BLOOM", true},
     {"DepthOfField", "TTT2_NX_DOF", true},    {"LightShafts", "TTT2_NX_SHAFTS", true},
     {"HeatHaze", "TTT2_NX_HAZE", true},       {"Weather", "TTT2_NX_WEATHER", true},
     {"PerformanceHUD", "TTT2_NX_HUD", true},  {"SelectScreenWelcome", "TTT2_NX_SELECT_WELCOME", true},
@@ -142,7 +146,7 @@ constexpr GameKey kGameKeys[] = {
     {"PlayerUsername", "TTT2_NX_PLAYER_USERNAME", false, true},
     {"Rumble", "TTT2_NX_RUMBLE", true},
 };
-constexpr size_t kProfileKeys = 8; // G228: Resolution .. Weather, the keys [docked] and [handheld] take
+constexpr size_t kProfileKeys = 9; // G228: Resolution .. Weather (+ GSR1), the keys [docked] and [handheld] take
 
 // As the last console QA (qa-v5, G193c), without its diagnostics.
 constexpr const char *kReleaseDefaults[][2] = {
@@ -244,6 +248,9 @@ constexpr const char *kDefaultSettings =
     "# Anti-aliasing: smooths jagged edges.     on / off (default: on)\n"
     "FXAA=on\n"
     "\n"
+    "# Snapdragon GSR 1 upscaler (sharpens <720p). on / off (default: off)\n"
+    "GSR1=off\n"
+    "\n"
     "# Glow around bright areas.                on / off (default: on)\n"
     "Bloom=on\n"
     "\n"
@@ -267,6 +274,7 @@ constexpr const char *kDefaultSettings =
     "Resolution=540\n"
     "Shadows=full\n"
     "FXAA=on\n"
+    "GSR1=off\n"
     "Bloom=on\n"
     "DepthOfField=on\n"
     "LightShafts=on\n"
@@ -715,7 +723,7 @@ std::string sanitize_player_name(const std::string &raw) {
   return out;
 }
 
-void init_player_profile() {
+bool init_player_profile() {
   const char *mode_env = std::getenv("TTT2_NX_PLAYER_NAME_MODE");
   const std::string mode = mode_env ? lowered(mode_env) : "auto";
   if (mode == "manual") {
@@ -727,13 +735,13 @@ void init_player_profile() {
     } else {
       std::fprintf(stderr, "ttt2: nx: player profile: manual mode with empty PlayerUsername, keeping default\n");
     }
-    return;
+    return true;
   }
 
   Result rc = accountInitialize(AccountServiceType_Application);
   if (R_FAILED(rc)) {
     std::fprintf(stderr, "ttt2: nx: player profile: accountInitialize failed 0x%X, keeping default\n", rc);
-    return;
+    return true;
   }
   const char *source = "none";
   AccountUid uid{};
@@ -741,16 +749,25 @@ void init_player_profile() {
   if (R_SUCCEEDED(rc) && accountUidIsValid(&uid)) {
     source = "preselected";
   } else {
-    // Require the player to pick a Switch user profile: pressing B re-opens the selector.
-    while (!accountUidIsValid(&uid) && appletMainLoop()) {
-      PselUserSelectionSettings psel{};
-      Result psel_rc = pselShowUserSelector(&uid, &psel);
-      if (R_SUCCEEDED(psel_rc) && accountUidIsValid(&uid)) {
-        source = "selector";
-        break;
-      }
-      std::fprintf(stderr, "ttt2: nx: player profile: selector cancelled/failed (rc=0x%X), prompting again\n", psel_rc);
-      svcSleepThread(100'000'000ULL);
+    if (!appletMainLoop()) {
+      std::fprintf(stderr, "ttt2: nx: player profile: applet closing before selector, exiting cleanly\n");
+      accountExit();
+      return false;
+    }
+    std::fflush(stderr);
+    PselUserSelectionSettings psel{};
+    Result psel_rc = pselShowUserSelector(&uid, &psel);
+    if (!appletMainLoop()) {
+      std::fprintf(stderr, "ttt2: nx: player profile: applet closed during selector, exiting cleanly\n");
+      accountExit();
+      return false;
+    }
+    if (R_SUCCEEDED(psel_rc) && accountUidIsValid(&uid)) {
+      source = "selector";
+    } else {
+      std::fprintf(stderr, "ttt2: nx: player profile: selector cancelled (rc=0x%X), keeping default\n", psel_rc);
+      accountExit();
+      return true;
     }
   }
 
@@ -774,6 +791,7 @@ void init_player_profile() {
   } else {
     std::fprintf(stderr, "ttt2: nx: player profile: no usable nickname (%s), keeping default\n", source);
   }
+  return true;
 }
 
 } // namespace
@@ -785,7 +803,12 @@ int main(int, char **) {
   host::nx::debug_menu_init();
   std::fputs(dev_report().c_str(), stderr);
   init_system_language();
-  init_player_profile();
+  if (!init_player_profile()) {
+    std::fprintf(stderr, "ttt2: nx: exit 0\n");
+    host::nx::flush_and_commit_log();
+    return 0;
+  }
+  start_log_flusher();
   host::nx::ensure_forwarder_npdm();
   host::nx::log_core_setup();
   // P2: official Horizon handheld GPU boost (460.8 MHz GPU / 1331.2 MHz RAM

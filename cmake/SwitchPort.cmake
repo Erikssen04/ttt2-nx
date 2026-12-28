@@ -103,7 +103,7 @@ add_library(cafe_runtime OBJECT
     runtime/src/gx2/surface.cpp runtime/src/gx2/texture.cpp
     runtime/src/title/framedata.cpp runtime/src/title/gauge.cpp runtime/src/title/input_delay.cpp
     runtime/src/title/controllers.cpp runtime/src/title/practice.cpp runtime/src/title/presentation.cpp
-    runtime/src/title/roster.cpp runtime/src/title/solo_ghost.cpp runtime/src/title/warp.cpp
+    runtime/src/title/roster.cpp runtime/src/title/skinning_wait.cpp runtime/src/title/solo_ghost.cpp runtime/src/title/warp.cpp
     runtime/src/title/video_clock.cpp runtime/src/title/video_hevc.cpp runtime/src/title/hevc_movies.cpp
     runtime/src/title/audio_tweaks.cpp
     runtime/src/title/nx_hot_funcs.cpp
@@ -180,7 +180,8 @@ nx_add_shader_program(nx_st_guest_fs ${NX_SELFTEST_DIR}/st_guest_fs.glsl frag)
 nx_add_shader_program(nx_st_probe_vs ${NX_SELFTEST_DIR}/st_probe_vs.glsl vert) # F2.3g
 nx_add_shader_program(nx_st_tex_fs ${NX_SELFTEST_DIR}/st_tex_fs.glsl frag)
 nx_add_shader_program(nx_fxaa_fs ${NX_SELFTEST_DIR}/fxaa_fs.glsl frag)
-dkp_add_embedded_binary_library(nx_selftest_shaders nx_st_tri_vs nx_st_solid_fs nx_st_guest_vs nx_st_guest_fs nx_st_probe_vs nx_st_tex_fs nx_fxaa_fs)
+nx_add_shader_program(nx_gsr1_fs ${NX_SELFTEST_DIR}/gsr1_fs.glsl frag)
+dkp_add_embedded_binary_library(nx_selftest_shaders nx_st_tri_vs nx_st_solid_fs nx_st_guest_vs nx_st_guest_fs nx_st_probe_vs nx_st_tex_fs nx_fxaa_fs nx_gsr1_fs)
 target_link_libraries(cafe_runtime PRIVATE nx_selftest_shaders)
 
 # ---- generated code: the guest program. -ffp-contract=off: GCC's GNU mode fuses a*b+c by default, and

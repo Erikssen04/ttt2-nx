@@ -25,6 +25,10 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace {
 
 bool video_trace() {
@@ -130,6 +134,49 @@ struct ReadStats {
 };
 ReadStats g_reads; // under hevc_picture's mutex
 
+bool video_direct_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("TTT2_NX_VIDEO_DIRECT");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+inline void deinterleave_nv12_row(const uint8_t* src_uv, uint8_t* dst_u, uint8_t* dst_v, int cw) {
+    int x = 0;
+#if defined(__aarch64__)
+    for (; x + 16 <= cw; x += 16) {
+        const uint8x16x2_t uv = vld2q_u8(src_uv + 2 * x);
+        vst1q_u8(dst_u + x, uv.val[0]);
+        vst1q_u8(dst_v + x, uv.val[1]);
+    }
+#endif
+    for (; x < cw; ++x) {
+        dst_u[x] = src_uv[2 * x];
+        dst_v[x] = src_uv[2 * x + 1];
+    }
+}
+
+inline void copy_picture_to_guest(const ::cafe::host::nx::video::Picture& pic, uint8_t* base, uint32_t y, uint32_t cb,
+                                  uint32_t cr, uint32_t pitch, uint32_t cpitch, int w, int h) {
+    for (int r = 0; r < h; ++r) {
+        std::memcpy(base + y + size_t(r) * pitch, pic.y + size_t(r) * pic.y_pitch, w);
+    }
+    const int cw = w / 2;
+    const int ch = h / 2;
+    for (int r = 0; r < ch; ++r) {
+        const uint8_t* src_u = pic.u + size_t(r) * pic.uv_pitch;
+        uint8_t* dst_u = base + cb + size_t(r) * cpitch;
+        uint8_t* dst_v = base + cr + size_t(r) * cpitch;
+        if (pic.nv12) {
+            deinterleave_nv12_row(src_u, dst_u, dst_v, cw);
+        } else {
+            std::memcpy(dst_u, src_u, cw);
+            std::memcpy(dst_v, pic.v + size_t(r) * pic.uv_pitch, cw);
+        }
+    }
+}
+
 const Cached* picture(Player& p, uint32_t index) {
     for (const Cached& c : p.cache)
         if (c.index == index) return &c;
@@ -162,10 +209,7 @@ const Cached* picture(Player& p, uint32_t index) {
         for (int r = 0; r < ch; ++r) {
             const uint8_t* src_u = pic.u + size_t(r) * pic.uv_pitch;
             if (pic.nv12) {
-                for (int x = 0; x < cw; ++x) {
-                    c.u[size_t(r) * cw + x] = src_u[2 * x];
-                    c.v[size_t(r) * cw + x] = src_u[2 * x + 1];
-                }
+                deinterleave_nv12_row(src_u, &c.u[size_t(r) * cw], &c.v[size_t(r) * cw], cw);
             } else {
                 std::memcpy(&c.u[size_t(r) * cw], src_u, cw);
                 std::memcpy(&c.v[size_t(r) * cw], pic.v + size_t(r) * pic.uv_pitch, cw);
@@ -239,19 +283,16 @@ bool hevc_picture(uint8_t* base, uint32_t handle, uint32_t data, uint32_t size, 
                      mi.uordblks / 1048576.0, mi.arena / 1048576.0);
     }
     if (!p.decoder) return true;
-    const Cached* c = picture(p, index);
-    if (!c) {
-        if (errors++ < 10) std::fprintf(stderr, "ttt2: video: G209: movie %u picture %u not decoded\n", movie_id, index);
-        return true;
-    }
     const uint32_t frame = handle + (type == 3 ? kFrameB : kFrameIP);
     const uint32_t cb = PPC_LOAD_U32(frame), cr = PPC_LOAD_U32(frame + 4), y = PPC_LOAD_U32(frame + 8);
     const uint32_t pitch_word = PPC_LOAD_U32(frame + 12), pitch = pitch_word & 0xFFFF;
-    const int w = std::min<int>(c->width, static_cast<int>(PPC_LOAD_U32(handle + kWidth)));
-    const int h = std::min<int>(c->height, static_cast<int>(PPC_LOAD_U32(handle + kHeight)));
+    const int guest_w = static_cast<int>(PPC_LOAD_U32(handle + kWidth));
+    const int guest_h = static_cast<int>(PPC_LOAD_U32(handle + kHeight));
+    const int movie_w = std::min<int>(static_cast<int>(p.movie->width), guest_w);
+    const int movie_h = std::min<int>(static_cast<int>(p.movie->height), guest_h);
     // G211: the chroma pitch is the high half of the pitch word (g210: 0x03000500 -> Y 1280, Cb/Cr 768; Cr - Cb = 768 x 360)
     uint32_t cpitch = pitch_word >> 16;
-    if (cpitch < static_cast<uint32_t>(w / 2)) {
+    if (cpitch < static_cast<uint32_t>(movie_w / 2)) {
         static bool warned = false;
         if (!warned) {
             warned = true;
@@ -259,18 +300,68 @@ bool hevc_picture(uint8_t* base, uint32_t handle, uint32_t data, uint32_t size, 
         }
         cpitch = pitch / 2;
     }
-    if (pitch < static_cast<uint32_t>(w) || !::cafe::guest_memory_committed(y, pitch * h) ||
-        !::cafe::guest_memory_committed(cb, cpitch * (h / 2)) || !::cafe::guest_memory_committed(cr, cpitch * (h / 2))) {
+    if (movie_w <= 0 || movie_h <= 0 || pitch < static_cast<uint32_t>(movie_w) ||
+        !::cafe::guest_memory_committed(y, pitch * movie_h) ||
+        !::cafe::guest_memory_committed(cb, cpitch * (movie_h / 2)) ||
+        !::cafe::guest_memory_committed(cr, cpitch * (movie_h / 2))) {
         if (errors++ < 10)
             std::fprintf(stderr, "ttt2: video: G209: criVmpv %08X frame %08X not as expected (Y %08X pitch %u)\n",
                          handle, frame, y, pitch);
         return true;
     }
-    for (int r = 0; r < h; ++r) std::memcpy(base + y + size_t(r) * pitch, &c->y[size_t(r) * c->width], w);
-    const int cw = w / 2;
-    for (int r = 0; r < h / 2; ++r) {
-        std::memcpy(base + cb + size_t(r) * cpitch, &c->u[size_t(r) * (c->width / 2)], cw);
-        std::memcpy(base + cr + size_t(r) * cpitch, &c->v[size_t(r) * (c->width / 2)], cw);
+    // Direct-to-guest fast path: when decoding in exact display order and not cached, skip the 1.4 MiB Cached copy.
+    bool already_cached = false;
+    for (const Cached& ce : p.cache) {
+        if (ce.index == index) {
+            already_cached = true;
+            break;
+        }
+    }
+    if (video_direct_enabled() && !already_cached && index == p.next && index < p.movie->frames.size()) {
+        p.next++;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool read = p.reader.read(*p.movie, index, p.frame);
+        g_reads.count(std::chrono::steady_clock::now() - t0);
+        ::cafe::host::nx::video::Picture pic;
+        if (!read || !p.decoder->decode(p.frame.data(), static_cast<int>(p.frame.size()), pic)) {
+            if (errors++ < 10) std::fprintf(stderr, "ttt2: video: G209: movie %u picture %u not decoded\n", movie_id, index);
+            return true;
+        }
+        const int w = std::min<int>(pic.width, guest_w);
+        const int h = std::min<int>(pic.height, guest_h);
+        if (w <= 0 || h <= 0 || pitch < static_cast<uint32_t>(w) || cpitch < static_cast<uint32_t>(w / 2) ||
+            !::cafe::guest_memory_committed(y, pitch * h) ||
+            !::cafe::guest_memory_committed(cb, cpitch * (h / 2)) ||
+            !::cafe::guest_memory_committed(cr, cpitch * (h / 2))) {
+            if (errors++ < 10)
+                std::fprintf(stderr, "ttt2: video: G209: criVmpv %08X frame %08X not as expected (Y %08X pitch %u)\n",
+                             handle, frame, y, pitch);
+            return true;
+        }
+        copy_picture_to_guest(pic, base, y, cb, cr, pitch, cpitch, w, h);
+    } else {
+        const Cached* c = picture(p, index);
+        if (!c) {
+            if (errors++ < 10) std::fprintf(stderr, "ttt2: video: G209: movie %u picture %u not decoded\n", movie_id, index);
+            return true;
+        }
+        const int w = std::min<int>(c->width, guest_w);
+        const int h = std::min<int>(c->height, guest_h);
+        if (w <= 0 || h <= 0 || pitch < static_cast<uint32_t>(w) || cpitch < static_cast<uint32_t>(w / 2) ||
+            !::cafe::guest_memory_committed(y, pitch * h) ||
+            !::cafe::guest_memory_committed(cb, cpitch * (h / 2)) ||
+            !::cafe::guest_memory_committed(cr, cpitch * (h / 2))) {
+            if (errors++ < 10)
+                std::fprintf(stderr, "ttt2: video: G209: criVmpv %08X frame %08X not as expected (Y %08X pitch %u)\n",
+                             handle, frame, y, pitch);
+            return true;
+        }
+        for (int r = 0; r < h; ++r) std::memcpy(base + y + size_t(r) * pitch, &c->y[size_t(r) * c->width], w);
+        const int cw = w / 2;
+        for (int r = 0; r < h / 2; ++r) {
+            std::memcpy(base + cb + size_t(r) * cpitch, &c->u[size_t(r) * (c->width / 2)], cw);
+            std::memcpy(base + cr + size_t(r) * cpitch, &c->v[size_t(r) * (c->width / 2)], cw);
+        }
     }
     static uint32_t shown = 0;
     if (shown++ < 3 || video_trace())

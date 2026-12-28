@@ -84,6 +84,9 @@ void open_log() {
                "\n==================== NEW SESSION %s ====================\n",
                when);
   std::fflush(stderr);
+}
+
+void start_log_flusher() {
   // G185a: flush buffered log every 5 s without fsync() every 2 s (periodic
   // fsync() stalls Switch SD/FAT32 reads and _flockfile(stderr) for 50-500 ms).
   // Set TTT2_NX_LOG_FSYNC=1 to restore 2 s fsync if debugging hard hangs.
@@ -749,12 +752,17 @@ bool init_player_profile() {
     std::fflush(stderr);
     PselUserSelectionSettings psel{};
     Result psel_rc = pselShowUserSelector(&uid, &psel);
-    if (R_SUCCEEDED(psel_rc) && accountUidIsValid(&uid) && appletMainLoop()) {
-      source = "selector";
-    } else {
-      std::fprintf(stderr, "ttt2: nx: player profile: selector cancelled/failed (rc=0x%X), exiting cleanly\n", psel_rc);
+    if (!appletMainLoop()) {
+      std::fprintf(stderr, "ttt2: nx: player profile: applet closed during selector, exiting cleanly\n");
       accountExit();
       return false;
+    }
+    if (R_SUCCEEDED(psel_rc) && accountUidIsValid(&uid)) {
+      source = "selector";
+    } else {
+      std::fprintf(stderr, "ttt2: nx: player profile: selector cancelled (rc=0x%X), keeping default\n", psel_rc);
+      accountExit();
+      return true;
     }
   }
 
@@ -790,7 +798,12 @@ int main(int, char **) {
   host::nx::debug_menu_init();
   std::fputs(dev_report().c_str(), stderr);
   init_system_language();
-  if (!init_player_profile()) quit(0);
+  if (!init_player_profile()) {
+    std::fprintf(stderr, "ttt2: nx: exit 0\n");
+    host::nx::flush_and_commit_log();
+    return 0;
+  }
+  start_log_flusher();
   host::nx::ensure_forwarder_npdm();
   host::nx::log_core_setup();
   // P2: official Horizon handheld GPU boost (460.8 MHz GPU / 1331.2 MHz RAM

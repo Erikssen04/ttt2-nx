@@ -2430,21 +2430,24 @@ std::atomic<uint64_t> g_leaf_checked{0}, g_leaf_bad{0};
 // The guest call `fn` from a native, returning to `ret`; with `leaf`, a one-instruction callee runs in line.
 struct VirtualCaller {
     bool leaf = false;
+    bool stats = false;
     uint64_t calls[nxeval::kSites] = {};
     uint64_t inlined[nxeval::kSites] = {};
     [[gnu::always_inline]] inline void call(::cafe::PPCContext& ctx, uint8_t* base, uint32_t fn, uint32_t ret, int site) {
         ctx.ctr = fn;
         ctx.lr = ret;
-        ++calls[site];
-        // One call in 64 per site (a shared tick: plain load and store, a lost update only shifts the sample).
-        const uint32_t tick = g_site_tick[site].load(std::memory_order_relaxed) + 1u;
-        g_site_tick[site].store(tick, std::memory_order_relaxed);
-        if (__builtin_expect((tick & 63u) == 0, 0)) site_sample(site, fn, 64);
+        if (__builtin_expect(stats, 0)) {
+            ++calls[site];
+            // One call in 64 per site (a shared tick: plain load and store, a lost update only shifts the sample).
+            const uint32_t tick = g_site_tick[site].load(std::memory_order_relaxed) + 1u;
+            g_site_tick[site].store(tick, std::memory_order_relaxed);
+            if (__builtin_expect((tick & 63u) == 0, 0)) site_sample(site, fn, 64);
+        }
         if (leaf) {
             const uint64_t v = leaf_info(base, fn);
             const uint8_t kind = static_cast<uint8_t>(v >> 48);
             if (kind != nxeval::kLeafCall) {
-                ++inlined[site];
+                if (__builtin_expect(stats, 0)) ++inlined[site];
                 int32_t every = g_leaf_check_every.load(std::memory_order_relaxed);
                 if (__builtin_expect(every < 0, 0)) every = leaf_check_init();
                 if (__builtin_expect(every > 0, 0) && (inlined[site] % static_cast<uint64_t>(every)) == 0) {
@@ -2461,6 +2464,7 @@ struct VirtualCaller {
         PPC_CHECK_RETURN(ret);
     }
     void flush() {
+        if (!stats) return;
         for (int i = 0; i < nxeval::kSites; ++i) {
             if (calls[i]) g_site[i].calls.fetch_add(calls[i], std::memory_order_relaxed);
             if (inlined[i]) g_site[i].inlined.fetch_add(inlined[i], std::memory_order_relaxed);
@@ -2549,7 +2553,15 @@ uint32_t find_08D27390(::cafe::PPCContext& ctx, uint8_t* base, uint32_t table, u
                 ctx.r[30] = id;
                 ctx.r[31] = obj;
                 ++n.virtual_calls;
-                n.vc.call(ctx, base, fn, 0x08D27414u, nxeval::kSiteFind); // sets CTR and LR as before
+                if (__builtin_expect(n.vc.leaf && !n.vc.stats &&
+                                        g_leaf_check_every.load(std::memory_order_relaxed) == 0 &&
+                                        (fn == 0x08C69078u || fn == 0x08C68FBCu), 1)) {
+                    ctx.ctr = fn;
+                    ctx.lr = 0x08D27414u;
+                    ctx.r[3] = (fn == 0x08C69078u ? 3u : 4u);
+                } else {
+                    n.vc.call(ctx, base, fn, 0x08D27414u, nxeval::kSiteFind); // sets CTR and LR as before
+                }
             }
             if (ctx.r[3] == 3u) {
                 ctx.r[3] = obj + 216; // sub_08C5A6E8
@@ -2602,13 +2614,16 @@ PPC_FUNC(sub_08D27390) {
     // The original's own recursion comes back here through sub_08C5A6E8 (a tail call: LR = 0x08D27428). Those calls,
     // and every call while a hotcheck runs _orig, take _orig; the native walk recurses inside itself.
     const bool on = ::cafe::host::nx::debug_state().native_find.load(std::memory_order_relaxed);
+    const bool stats = ::cafe::host::nx::stats_log_enabled();
     if (!on || ctx.lr == 0x08D27428u || g_find_orig_only.load(std::memory_order_relaxed) != 0) {
         sub_08D27390_orig(ctx, base);
-        if (!on && ctx.lr != 0x08D27428u) g_find_calls.fetch_add(1, std::memory_order_relaxed);
+        if (stats && !on && ctx.lr != 0x08D27428u) g_find_calls.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    if (__builtin_expect(g_leaf_check_every.load(std::memory_order_relaxed) < 0, 0)) leaf_check_init();
     FindCounts n;
     n.vc.leaf = ::cafe::host::nx::debug_state().leaf_inline.load(std::memory_order_relaxed);
+    n.vc.stats = stats;
     const int32_t every = hotcheck_every();
     if (__builtin_expect(every != 0, 0) && hotcheck_pick(g_hc_08D27390, every)) {
         hotcheck_run(g_hc_08D27390, ctx, base,
@@ -2622,14 +2637,16 @@ PPC_FUNC(sub_08D27390) {
     } else {
         native_08D27390(ctx, base, n);
     }
-    const uint64_t c = g_find_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    g_find_native.fetch_add(1, std::memory_order_relaxed);
-    g_find_nodes_sum.fetch_add(n.nodes, std::memory_order_relaxed);
-    g_find_virtual_sum.fetch_add(n.virtual_calls, std::memory_order_relaxed);
-    n.vc.flush();
-    if ((c & 1023u) == 0) {
-        find_report(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now().time_since_epoch()).count());
+    if (__builtin_expect(stats, 0)) {
+        const uint64_t c = g_find_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        g_find_native.fetch_add(1, std::memory_order_relaxed);
+        g_find_nodes_sum.fetch_add(n.nodes, std::memory_order_relaxed);
+        g_find_virtual_sum.fetch_add(n.virtual_calls, std::memory_order_relaxed);
+        n.vc.flush();
+        if ((c & 1023u) == 0) {
+            find_report(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
+        }
     }
 }
 
@@ -2641,8 +2658,26 @@ extern "C" void sub_089B9EA4_orig(::cafe::PPCContext& __restrict ctx, uint8_t* _
 
 namespace {
 
-std::atomic<uint64_t> g_eval_top{0}, g_eval_native{0};
+std::atomic<uint64_t> g_eval_top{0}, g_eval_native{0}, g_eval_fast{0};
+std::atomic<uint64_t> g_eval_chk_tick{0}, g_eval_checked{0}, g_eval_check_bad{0};
 std::atomic<int64_t> g_eval_report_ns{0};
+
+inline bool fast_eval_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("TTT2_NX_FAST_EVAL");
+        return !v || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+inline int32_t eval_check_every() {
+    static const int32_t every = [] {
+        const char* v = std::getenv("TTT2_NX_EVAL_CHECK");
+        const int32_t n = v ? std::atoi(v) : 0;
+        return n > 0 ? n : 0;
+    }();
+    return every;
+}
 
 [[gnu::cold, gnu::noinline]] void eval_report(uint8_t* base) {
     const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2659,27 +2694,97 @@ std::atomic<int64_t> g_eval_report_ns{0};
     const double s = static_cast<double>(now - last) / 1e9;
     const uint64_t top = g_eval_top.exchange(0, std::memory_order_relaxed);
     const uint64_t nat = g_eval_native.exchange(0, std::memory_order_relaxed);
-    std::fprintf(stderr, "ttt2: eval 089BA02C/089B9EA4 (G163): last %.1f s: %llu entries (%llu native, whose recursion stays inside), %.0f/s\n", s,
-                 static_cast<unsigned long long>(top), static_cast<unsigned long long>(nat), top / s);
+    const uint64_t fast = g_eval_fast.exchange(0, std::memory_order_relaxed);
+    std::fprintf(stderr, "ttt2: eval 089BA02C/089B9EA4 (G163): last %.1f s: %llu entries (%llu native, %llu fast), %.0f/s\n", s,
+                 static_cast<unsigned long long>(top), static_cast<unsigned long long>(nat),
+                 static_cast<unsigned long long>(fast), top / s);
     sites_report(base, s);
 }
 
 template <bool kBA02C>
 [[gnu::always_inline]] inline void eval_entry(::cafe::PPCContext& ctx, uint8_t* base) {
     const auto& st = ::cafe::host::nx::debug_state();
-    const uint64_t c = g_eval_top.fetch_add(1, std::memory_order_relaxed) + 1;
+    const bool stats = ::cafe::host::nx::stats_log_enabled();
+    bool fast_hit = false;
     if (!st.native_eval.load(std::memory_order_relaxed)) {
         if constexpr (kBA02C) sub_089BA02C_orig(ctx, base);
         else sub_089B9EA4_orig(ctx, base);
+    } else if constexpr (kBA02C) {
+        if (fast_eval_enabled()) {
+            const int32_t check_every = eval_check_every();
+            if (__builtin_expect(check_every > 0, 0) &&
+                (g_eval_chk_tick.fetch_add(1, std::memory_order_relaxed) % static_cast<uint64_t>(check_every)) == 0) {
+                const uint32_t tok = PPC_LOAD_U32(ctx.r[4]);
+                const uint32_t node = ctx.r[6];
+                const bool is_op = tok >= 0x80BE0000u && tok <= 0x80BE0003u && node != 0u;
+                const uint32_t orig_mask = PPC_LOAD_U32(ctx.r[7]);
+                const uint32_t orig_cur = is_op ? PPC_LOAD_U32(node + 176u) : 0u;
+                const ::cafe::PPCContext before = ctx;
+                if (nxeval::try_fast_089BA02C(ctx, base)) {
+                    const uint32_t fast_r3 = ctx.r[3];
+                    const uint32_t fast_mask = PPC_LOAD_U32(before.r[7]);
+                    const uint32_t fast_cur = is_op ? PPC_LOAD_U32(node + 176u) : 0u;
+                    ctx = before;
+                    PPC_STORE_U32(before.r[7], orig_mask);
+                    if (is_op) PPC_STORE_U32(node + 176u, orig_cur);
+                    VirtualCaller vc;
+                    vc.leaf = st.leaf_inline.load(std::memory_order_relaxed);
+                    vc.stats = stats;
+                    nxeval::nat_089BA02C(ctx, base, vc);
+                    vc.flush();
+                    const uint32_t ref_r3 = ctx.r[3];
+                    const uint32_t ref_mask = PPC_LOAD_U32(before.r[7]);
+                    const uint32_t ref_cur = is_op ? PPC_LOAD_U32(node + 176u) : 0u;
+                    const bool ok = (fast_r3 == ref_r3) && (fast_mask == ref_mask) && (fast_cur == ref_cur);
+                    const uint64_t n = g_eval_checked.fetch_add(1, std::memory_order_relaxed) + 1;
+                    const uint64_t b = ok ? g_eval_check_bad.load(std::memory_order_relaxed)
+                                          : g_eval_check_bad.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (!ok && b <= 16) {
+                        std::fprintf(stderr, "ttt2: fast eval MISMATCH tok=%08X r3 fast=%08X ref=%08X mask fast=%08X ref=%08X cur fast=%08X ref=%08X\n",
+                                     tok, fast_r3, ref_r3, fast_mask, ref_mask, fast_cur, ref_cur);
+                    }
+                    if (n == 10 || n == 100 || n == 1000 || n == 10000 || n % 100000 == 0) {
+                        std::fprintf(stderr, "ttt2: fast eval check: %llu checked, %llu bad\n",
+                                     static_cast<unsigned long long>(n), static_cast<unsigned long long>(b));
+                    }
+                    fast_hit = true;
+                } else {
+                    VirtualCaller vc;
+                    vc.leaf = st.leaf_inline.load(std::memory_order_relaxed);
+                    vc.stats = stats;
+                    nxeval::nat_089BA02C(ctx, base, vc);
+                    vc.flush();
+                }
+            } else if (nxeval::try_fast_089BA02C(ctx, base)) {
+                fast_hit = true;
+            } else {
+                VirtualCaller vc;
+                vc.leaf = st.leaf_inline.load(std::memory_order_relaxed);
+                vc.stats = stats;
+                nxeval::nat_089BA02C(ctx, base, vc);
+                vc.flush();
+            }
+        } else {
+            VirtualCaller vc;
+            vc.leaf = st.leaf_inline.load(std::memory_order_relaxed);
+            vc.stats = stats;
+            nxeval::nat_089BA02C(ctx, base, vc);
+            vc.flush();
+        }
+        if (__builtin_expect(stats, 0)) g_eval_native.fetch_add(1, std::memory_order_relaxed);
     } else {
         VirtualCaller vc;
         vc.leaf = st.leaf_inline.load(std::memory_order_relaxed);
-        if constexpr (kBA02C) nxeval::nat_089BA02C(ctx, base, vc);
-        else nxeval::nat_089B9EA4(ctx, base, vc);
+        vc.stats = stats;
+        nxeval::nat_089B9EA4(ctx, base, vc);
         vc.flush();
-        g_eval_native.fetch_add(1, std::memory_order_relaxed);
+        if (__builtin_expect(stats, 0)) g_eval_native.fetch_add(1, std::memory_order_relaxed);
     }
-    if ((c & 1023u) == 0) eval_report(base);
+    if (__builtin_expect(stats, 0)) {
+        const uint64_t c = g_eval_top.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (fast_hit) g_eval_fast.fetch_add(1, std::memory_order_relaxed);
+        if ((c & 1023u) == 0) eval_report(base);
+    }
 }
 
 } // namespace

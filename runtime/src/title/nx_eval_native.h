@@ -24,6 +24,7 @@
 #include "cafe/ppc_ops.h"
 
 #include <cstdint>
+#include <cstring>
 
 namespace nxeval {
 
@@ -381,6 +382,142 @@ void nat_089B9EA4(PPCContext& ctx, uint8_t* base, H& h) {
     ctx.r[0] = PPC_LOAD_U32(sp + 60u);
     ctx.lr = ctx.r[0];
     ctx.r[1] = sp + 56u;
+}
+
+// Fast-path for the 7 hot virtual callees observed in 2-day Switch hardware logs (~3.8M calls/sec in Character Select):
+//   - sub_089B3F90: token stream next()
+//   - sub_089DECBC / sub_089DECCC / sub_089DECE4: FlatArraySet next / begin / end
+//   - sub_089B316C / sub_089B31A4 / sub_089B3234: ConcatSet next / begin / end
+// Falls back cleanly to nat_089BA02C for any unrecognized vtable or unexpected shape.
+struct SetSlice {
+    const uint8_t* data;
+    uint32_t count;
+};
+
+inline uint32_t fast_next_token(uint8_t* base, uint32_t node) {
+    if (PPC_LOAD_U32(node + 160u) == 0u) return 0xFEFE0000u;
+    const uint32_t sent = node + 148u;
+    uint32_t cur = PPC_LOAD_U32(node + 176u);
+    if (cur == sent) return 0xFEFE0000u;
+    cur = PPC_LOAD_U32(cur + 4u);
+    PPC_STORE_U32(node + 176u, cur);
+    if (cur == sent) return 0xFEFE0000u;
+    return PPC_LOAD_U32(cur + 8u);
+}
+
+inline bool flatten_slice(const uint8_t* base, uint32_t set, uint32_t count, SetSlice* out, int& n, int depth) {
+    if (count == 0u) return true;
+    if (depth > 8 || set == 0u) return false;
+    const uint32_t vt = PPC_LOAD_U32(set);
+    const uint32_t fn_next = PPC_LOAD_U32(vt + 100u);
+    if (fn_next == 0x089DECBCu) { // FlatArraySet
+        if (n >= 16) return false;
+        out[n++] = {base + PPC_LOAD_U32(set + 60u), count};
+        return true;
+    }
+    if (fn_next == 0x089B316Cu) { // ConcatSet
+        const uint32_t left = PPC_LOAD_U32(set + 40u);
+        const uint32_t right = PPC_LOAD_U32(set + 44u);
+        const uint32_t left_count = PPC_LOAD_U32(set + 48u);
+        const uint32_t n_left = count < left_count ? count : left_count;
+        if (n_left > 0u && !flatten_slice(base, left, n_left, out, n, depth + 1)) return false;
+        if (count > left_count && !flatten_slice(base, right, count - left_count, out, n, depth + 1)) return false;
+        return true;
+    }
+    return false;
+}
+
+inline bool flatten_set(const uint8_t* base, uint32_t set, SetSlice* out, int& n) {
+    n = 0;
+    if (set == 0u) return false;
+    const uint32_t vt = PPC_LOAD_U32(set);
+    const uint32_t fn_next = PPC_LOAD_U32(vt + 100u);
+    const uint32_t fn_begin = PPC_LOAD_U32(vt + 108u);
+    const uint32_t fn_end = PPC_LOAD_U32(vt + 116u);
+    if (fn_begin == 0x089DECCCu && fn_end == 0x089DECE4u && fn_next == 0x089DECBCu) {
+        return flatten_slice(base, set, PPC_LOAD_U32(set + 52u), out, n, 0);
+    }
+    if (fn_begin == 0x089B31A4u && fn_end == 0x089B3234u && fn_next == 0x089B316Cu) {
+        const uint32_t right = PPC_LOAD_U32(set + 44u);
+        if (right == 0u) return false;
+        const uint32_t right_next = PPC_LOAD_U32(PPC_LOAD_U32(right) + 100u);
+        if (right_next != 0x089DECBCu && right_next != 0x089B316Cu) return false;
+        return flatten_slice(base, set, PPC_LOAD_U32(set + 56u), out, n, 0);
+    }
+    return false;
+}
+
+inline bool fast_scan_slices(const SetSlice* slices, int n, uint32_t key_be) {
+    for (int s = 0; s < n; ++s) {
+        const uint8_t* p = slices[s].data;
+        const uint32_t count = slices[s].count;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t w;
+            std::memcpy(&w, p + (i << 2), 4);
+            if (w == key_be) return true;
+        }
+    }
+    return false;
+}
+
+inline uint32_t fast_eval_089BA02C(uint8_t* base, uint32_t tok, const SetSlice* slices, int n,
+                                   uint32_t node, uint32_t& out_mask, uint32_t idx);
+
+inline void fast_eval_089B9EA4(uint8_t* base, uint32_t tok_init, const SetSlice* slices, int n,
+                               uint32_t node, uint32_t& out_mask, uint32_t& out_count_mask) {
+    uint32_t idx = 0u;
+    if (tok_init != kEndToken) {
+        for (;;) {
+            const uint32_t t = fast_next_token(base, node);
+            const uint32_t res = fast_eval_089BA02C(base, t, slices, n, node, out_mask, idx);
+            if (res == 0u) out_mask |= slw(1u, idx);
+            ++idx;
+            if (t == kEndToken) break;
+        }
+    }
+    if (idx > 1u) {
+        const uint32_t bits = idx - 1u;
+        out_count_mask |= (bits >= 32u ? 0xFFFFFFFFu : ((1u << bits) - 1u));
+    }
+}
+
+inline uint32_t fast_eval_089BA02C(uint8_t* base, uint32_t tok, const SetSlice* slices, int n,
+                                   uint32_t node, uint32_t& out_mask, uint32_t idx) {
+    if (tok == kEndToken) return 3u;
+    if (tok >= 0x80BE0000u && tok <= 0x80BE0003u) {
+        uint32_t v20 = 0u;
+        uint32_t v24 = 0u;
+        fast_eval_089B9EA4(base, tok, slices, n, node, v20, v24);
+        switch (tok) {
+        case 0x80BE0000u: return (v24 ^ v20) != 0u ? 1u : 0u;
+        case 0x80BE0001u: return (v24 & v20) == 0u ? 1u : 0u;
+        case 0x80BE0002u: return (v24 ^ v20) == 0u ? 1u : 0u;
+        default: return (v24 & v20) != 0u ? 1u : 0u;
+        }
+    }
+    if (fast_scan_slices(slices, n, __builtin_bswap32(tok))) out_mask |= slw(1u, idx);
+    return 4u;
+}
+
+inline bool try_fast_089BA02C(PPCContext& ctx, uint8_t* base) {
+    const uint32_t tok = PPC_LOAD_U32(ctx.r[4]);
+    if (tok == kEndToken) {
+        ctx.r[3] = 3u;
+        return true;
+    }
+    const uint32_t node = ctx.r[6];
+    if (tok >= 0x80BE0000u && tok <= 0x80BE0003u) {
+        if (node == 0u || PPC_LOAD_U32(PPC_LOAD_U32(node) + 260u) != 0x089B3F90u) return false;
+    }
+    SetSlice slices[16];
+    int n = 0;
+    if (!flatten_set(base, ctx.r[5], slices, n)) return false;
+    uint32_t mask = PPC_LOAD_U32(ctx.r[7]);
+    const uint32_t idx = PPC_LOAD_U32(ctx.r[8]);
+    const uint32_t res = fast_eval_089BA02C(base, tok, slices, n, node, mask, idx);
+    PPC_STORE_U32(ctx.r[7], mask);
+    ctx.r[3] = res;
+    return true;
 }
 
 } // namespace nxeval

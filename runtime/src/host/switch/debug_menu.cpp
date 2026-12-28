@@ -476,8 +476,8 @@ void debug_menu_init() {
     if (const char* v = std::getenv("TTT2_NX_HW_COMP"); v && std::strcmp(v, "0") == 0) st.hw_comp.store(false);
     if (const char* v = std::getenv("TTT2_NX_GPU_TIMING"); v && std::atoi(v) != 0) st.gpu_timing.store(true);
     if (const char* v = std::getenv("TTT2_NX_NATIVE_FIND")) st.native_find.store(std::atoi(v) != 0); // G161 (on by default since G163)
-    if (const char* v = std::getenv("TTT2_NX_NATIVE_EVAL"); v && std::atoi(v) != 0) st.native_eval.store(true); // G163
-    if (const char* v = std::getenv("TTT2_NX_LEAF_INLINE"); v && std::atoi(v) != 0) st.leaf_inline.store(true); // G163
+    if (const char* v = std::getenv("TTT2_NX_NATIVE_EVAL")) st.native_eval.store(std::atoi(v) != 0); // G163
+    if (const char* v = std::getenv("TTT2_NX_LEAF_INLINE")) st.leaf_inline.store(std::atoi(v) != 0); // G163
     init_profiles(); // G228: resolution, shadows and effects, per mode
     if (const char* v = std::getenv("TTT2_NX_LAZY_BARRIER"); v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0)) {
         st.lazy_barrier.store(true);

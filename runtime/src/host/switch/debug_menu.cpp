@@ -115,7 +115,7 @@ constexpr uint8_t kFont8x8[95][8] = {
 // The menu's rows, in order (G153: an enum; the switch's live renderer switches and Skip PS added).
 enum Item : int {
     kHud, kBilinear, kRes, kShadows, kBloom, kDof, kShafts, kWeather, kStateCache, kGpuTiming, kPointer,
-    kFeedback, kBlocks, kKeepGpuTex, kDepthPart, kTarget1D, kSkipSO, kAlpha8, kFastCopy, kSkipInert, kLazyBarrier, kFxaa, kNativeFind, kNativeEval, kLeafInline, kSkipPS, kSkipGroup,
+    kFeedback, kBlocks, kKeepGpuTex, kDepthPart, kTarget1D, kSkipSO, kAlpha8, kFastCopy, kSkipInert, kLazyBarrier, kFxaa, kGsr1, kNativeFind, kNativeEval, kLeafInline, kSkipPS, kSkipGroup,
     kMenuItems
 };
 constexpr const char* kLabels[kMenuItems] = {
@@ -141,6 +141,7 @@ constexpr const char* kLabels[kMenuItems] = {
     "Skip draws writing 0",
     "Lazy barrier (G1)",
     "FXAA (present AA)",
+    "GSR1 (upscaler)",
     "Native find 08D27390",
     "Native eval 089BA02C",
     "Inline leaf virtuals",
@@ -150,7 +151,7 @@ constexpr const char* kLabels[kMenuItems] = {
 // Short names for the periodic log line (G153).
 constexpr const char* kShort[kMenuItems] = {
     "Hud", "Bil", "Res", "Shd", "Blm", "DoF", "Shf", "Wth", "SC", "GpuT", "Ptr",
-    "Fb", "Blk", "KeepGpuTex", "DepthPart", "T1D", "SkipSO", "Alpha8", "FastCopy", "SkipInert", "LazyBar", "FXAA", "NFind", "NEval", "Leaf", "SkipPS", "Group10",
+    "Fb", "Blk", "KeepGpuTex", "DepthPart", "T1D", "SkipSO", "Alpha8", "FastCopy", "SkipInert", "LazyBar", "FXAA", "GSR1", "NFind", "NEval", "Leaf", "SkipPS", "Group10",
 };
 const char* on_off(const std::atomic<bool>& b) { return b.load(std::memory_order_relaxed) ? "ON" : "OFF"; }
 
@@ -183,6 +184,7 @@ void value_text(int item, char* out, size_t size) {
     case kSkipInert: std::snprintf(out, size, "%s", on_off(st.skip_inert)); break;
     case kLazyBarrier: std::snprintf(out, size, "%s", on_off(st.lazy_barrier)); break;
     case kFxaa: std::snprintf(out, size, "%s", on_off(st.fxaa)); break;
+    case kGsr1: std::snprintf(out, size, "%s", on_off(st.gsr1)); break;
     case kNativeFind: std::snprintf(out, size, "%s", on_off(st.native_find)); break;
     case kNativeEval: std::snprintf(out, size, "%s", on_off(st.native_eval)); break;
     case kLeafInline: std::snprintf(out, size, "%s", on_off(st.leaf_inline)); break;
@@ -217,13 +219,13 @@ void log_change(int item) {
 }
 
 // G204: the quick menu's rows (the player's: resolution, HUD, shadows, effects, controllers) and, last, the way to the full menu.
-enum QuickItem : int { qRes, qShadows, qFxaa, qBloom, qDof, qShafts, qHaze, qWeather, qHud, qControllers, qFull, kQuickItems };
+enum QuickItem : int { qRes, qGsr1, qShadows, qFxaa, qBloom, qDof, qShafts, qHaze, qWeather, qHud, qControllers, qFull, kQuickItems };
 constexpr const char* kQuickLabels[kQuickItems] = {
-    "Resolution", "Shadows", "FXAA (anti-aliasing)", "Bloom / glare", "Depth of field", "Light shafts", "Heat haze",
+    "Resolution", "GSR1 (upscaler)", "Shadows", "FXAA (anti-aliasing)", "Bloom / glare", "Depth of field", "Light shafts", "Heat haze",
     "Weather / particles", "Performance HUD", "Controllers (1-4P)", "Full debug menu",
 };
 // The full menu's row with the same switch (value_text, log_change); -1: none.
-constexpr int kQuickAsFull[kQuickItems] = {kRes, kShadows, kFxaa, kBloom, kDof, kShafts, -1, kWeather, kHud, -1, -1};
+constexpr int kQuickAsFull[kQuickItems] = {kRes, kGsr1, kShadows, kFxaa, kBloom, kDof, kShafts, -1, kWeather, kHud, -1, -1};
 
 int quick_items() {
     return debug_state().debug_menu_allowed.load(std::memory_order_relaxed) ? kQuickItems : kQuickItems - 1;
@@ -262,6 +264,7 @@ bool quick_input(uint64_t pressed) {
             st.res_preset.store((st.res_preset.load(std::memory_order_relaxed) + delta + kResPresetCount) % kResPresetCount,
                                 std::memory_order_relaxed);
             break;
+        case qGsr1: flip(st.gsr1); break;
         case qShadows:
             st.shadow_mode.store((st.shadow_mode.load(std::memory_order_relaxed) + delta + kShadowModeCount) % kShadowModeCount,
                                  std::memory_order_relaxed);
@@ -296,7 +299,7 @@ bool quick_input(uint64_t pressed) {
 // being left and the other one's are loaded. Only the input thread touches these after debug_menu_init().
 struct Profile {
     int res = 0, shadows = 0;
-    bool fxaa = false, bloom = true, dof = true, shafts = true, haze = true, weather = true;
+    bool fxaa = false, gsr1 = false, bloom = true, dof = true, shafts = true, haze = true, weather = true;
 };
 Profile g_profiles[2]; // 0 docked, 1 handheld
 std::atomic<int> g_profile{-1}; // the live one; -1: AutoProfile off (the render thread reads it)
@@ -330,6 +333,10 @@ Profile read_profile(const char* prefix) {
         else if (std::strcmp(v, "low") == 0 || std::strcmp(v, "4") == 0) p.shadows = 4;
     }
     if (const char* v = profile_env(prefix, "FXAA"); v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0)) p.fxaa = true;
+    if (const char* v = profile_env(prefix, "GSR1")) {
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0) p.gsr1 = true;
+        else if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) p.gsr1 = false;
+    }
     // S3-W: TTT2_NX_BLOOM=off (also 0, renderer or native, the S3-S names) turns bloom off in the renderer.
     if (const char* v = profile_env(prefix, "BLOOM");
         is_off(v) || (v && (std::strcmp(v, "renderer") == 0 || std::strcmp(v, "native") == 0))) {
@@ -353,6 +360,7 @@ void apply_profile(const Profile& p) {
     st.res_preset.store(p.res, std::memory_order_relaxed);
     st.shadow_mode.store(p.shadows, std::memory_order_relaxed);
     st.fxaa.store(p.fxaa, std::memory_order_relaxed);
+    st.gsr1.store(p.gsr1, std::memory_order_relaxed);
     st.bloom_enabled.store(p.bloom, std::memory_order_relaxed);
     st.dof_enabled.store(p.dof, std::memory_order_relaxed);
     st.light_shafts_enabled.store(p.shafts, std::memory_order_relaxed);
@@ -366,6 +374,7 @@ Profile live_profile() {
     p.res = st.res_preset.load(std::memory_order_relaxed);
     p.shadows = st.shadow_mode.load(std::memory_order_relaxed);
     p.fxaa = st.fxaa.load(std::memory_order_relaxed);
+    p.gsr1 = st.gsr1.load(std::memory_order_relaxed);
     p.bloom = st.bloom_enabled.load(std::memory_order_relaxed);
     p.dof = st.dof_enabled.load(std::memory_order_relaxed);
     p.shafts = st.light_shafts_enabled.load(std::memory_order_relaxed);
@@ -377,9 +386,9 @@ Profile live_profile() {
 const char* profile_name(int i) { return i == 0 ? "docked" : "handheld"; }
 
 void log_profile(const char* what, int i, const Profile& p) {
-    std::fprintf(stderr, "ttt2: nx: profile (G228): %s %s: Res %s, Shadows %s, FXAA %d, Bloom %d, DoF %d, Shafts %d, "
+    std::fprintf(stderr, "ttt2: nx: profile (G228): %s %s: Res %s, Shadows %s, FXAA %d, GSR1 %d, Bloom %d, DoF %d, Shafts %d, "
                  "Haze %d, Weather %d\n", what, profile_name(i), res_preset_name(p.res), shadow_mode_name(p.shadows),
-                 p.fxaa, p.bloom, p.dof, p.shafts, p.haze, p.weather);
+                 p.fxaa, p.gsr1, p.bloom, p.dof, p.shafts, p.haze, p.weather);
 }
 
 int console_profile() { return appletGetOperationMode() == AppletOperationMode_Console ? 0 : 1; }
@@ -590,6 +599,7 @@ bool debug_menu_handle_input(uint64_t held, bool combo) {
         case kSkipInert: flip(st.skip_inert); break;
         case kLazyBarrier: flip(st.lazy_barrier); break;
         case kFxaa: flip(st.fxaa); break;
+        case kGsr1: flip(st.gsr1); break;
         case kNativeFind: flip(st.native_find); break;
         case kNativeEval: flip(st.native_eval); break;
         case kLeafInline: flip(st.leaf_inline); break;

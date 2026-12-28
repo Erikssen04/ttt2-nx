@@ -15,6 +15,7 @@
 | Vulkan-Headers (Khronos, [KhronosGroup/Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) `73814d00`), `vulkan.h`, `vulkan_core.h`, `vk_platform.h` and `vk_video/` only | `third_party/Vulkan-Headers/` | Type declarations in a runtime header (nothing links Vulkan) | Apache-2.0 / MIT (`third_party/Vulkan-Headers/LICENSE.md`, `LICENSES/`) |
 | deko3d 0.5.0 (fincs, devkitPro), patched | `nx/third_party/deko3d/` | The Switch GPU API, built from source with the patches in `PATCHES.md` | zlib (`nx/third_party/deko3d/LICENSE`) |
 | uam (fincs, devkitPro), patched, with code imported from Mesa | `nx/third_party/uam/src/` | Shader compiler: in the PC builder, and in the `.nro` for shaders missing from the cache | zlib; Mesa parts MIT (`nx/third_party/uam/src/LICENSE`) |
+| Snapdragon Game Super Resolution v1 (Qualcomm Innovation Center, Inc.) | `runtime/src/gpu/deko3d/selftest/gsr1_fs.glsl` | Single-pass spatial edge-directed upscaler for `deko3d::present()` | BSD-3-Clause |
 
 ## Linked into the `.nro` (from the devkitPro toolchain image)
 

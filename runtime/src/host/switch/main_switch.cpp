@@ -133,7 +133,8 @@ struct GameKey {
 };
 constexpr GameKey kGameKeys[] = {
     {"Resolution", "TTT2_NX_RES", false},     {"Shadows", "TTT2_NX_SHADOWS", false},
-    {"FXAA", "TTT2_NX_FXAA", true},           {"Bloom", "TTT2_NX_BLOOM", true},
+    {"FXAA", "TTT2_NX_FXAA", true},           {"GSR1", "TTT2_NX_GSR1", true},
+    {"Bloom", "TTT2_NX_BLOOM", true},
     {"DepthOfField", "TTT2_NX_DOF", true},    {"LightShafts", "TTT2_NX_SHAFTS", true},
     {"HeatHaze", "TTT2_NX_HAZE", true},       {"Weather", "TTT2_NX_WEATHER", true},
     {"PerformanceHUD", "TTT2_NX_HUD", true},  {"SelectScreenWelcome", "TTT2_NX_SELECT_WELCOME", true},
@@ -145,7 +146,7 @@ constexpr GameKey kGameKeys[] = {
     {"PlayerUsername", "TTT2_NX_PLAYER_USERNAME", false, true},
     {"Rumble", "TTT2_NX_RUMBLE", true},
 };
-constexpr size_t kProfileKeys = 8; // G228: Resolution .. Weather, the keys [docked] and [handheld] take
+constexpr size_t kProfileKeys = 9; // G228: Resolution .. Weather (+ GSR1), the keys [docked] and [handheld] take
 
 // As the last console QA (qa-v5, G193c), without its diagnostics.
 constexpr const char *kReleaseDefaults[][2] = {
@@ -247,6 +248,9 @@ constexpr const char *kDefaultSettings =
     "# Anti-aliasing: smooths jagged edges.     on / off (default: on)\n"
     "FXAA=on\n"
     "\n"
+    "# Snapdragon GSR 1 upscaler (sharpens <720p). on / off (default: off)\n"
+    "GSR1=off\n"
+    "\n"
     "# Glow around bright areas.                on / off (default: on)\n"
     "Bloom=on\n"
     "\n"
@@ -270,6 +274,7 @@ constexpr const char *kDefaultSettings =
     "Resolution=540\n"
     "Shadows=full\n"
     "FXAA=on\n"
+    "GSR1=off\n"
     "Bloom=on\n"
     "DepthOfField=on\n"
     "LightShafts=on\n"

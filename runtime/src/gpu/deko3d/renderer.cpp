@@ -105,6 +105,7 @@
 #include "nx_st_probe_vs_dksh.h"
 #include "nx_st_tex_fs_dksh.h"
 #include "nx_fxaa_fs_dksh.h"
+#include "nx_gsr1_fs_dksh.h"
 #include "nx_st_solid_fs_dksh.h"
 #include "nx_st_tri_vs_dksh.h"
 
@@ -1382,6 +1383,8 @@ private:
     DkShader st_tri_vs_, st_solid_fs_, st_guest_vs_, st_guest_fs_, st_probe_vs_, st_tex_fs_;
     DkShader fxaa_fs_{};
     bool fxaa_ready_ = false;
+    DkShader gsr1_fs_{};
+    bool gsr1_ready_ = false;
     uint32_t fxaa_sampler_ = 0;
     // F2.3g (g): what the CPU expects the probe to read (same layout as st_probe_vs.glsl), from the replayed draw.
     uint32_t probe_cpu_[kProbeVec4s * 4] = {};
@@ -1757,6 +1760,7 @@ DkRenderer::DkRenderer() {
     }
     const bool tri_vs_ok = load_embedded(st_tri_vs_, nx_st_tri_vs_dksh, nx_st_tri_vs_dksh_size);
     const bool fxaa_fs_ok = load_embedded(fxaa_fs_, nx_fxaa_fs_dksh, nx_fxaa_fs_dksh_size);
+    const bool gsr1_fs_ok = load_embedded(gsr1_fs_, nx_gsr1_fs_dksh, nx_gsr1_fs_dksh_size);
     if (gpu_check_) { // (first in the code memory: no other shader ran or was prefetched before them)
         selftest_ok_ = tri_vs_ok &&
                        load_embedded(st_solid_fs_, nx_st_solid_fs_dksh, nx_st_solid_fs_dksh_size) &&
@@ -1819,6 +1823,7 @@ DkRenderer::DkRenderer() {
             fxaa_sampler_ = sampler_descriptors_++;
             std::memcpy(base + kSamplerDescriptorsAt + fxaa_sampler_ * kDescriptorBytes, &fx_sd, sizeof fx_sd);
             fxaa_ready_ = true;
+            gsr1_ready_ = gsr1_fs_ok;
         }
         DkCmdBuf c = cmd(); // (binds the descriptor sets)
         DkImageView target;
@@ -5999,10 +6004,16 @@ void DkRenderer::present(bool check) {
     if (scan_valid_) {
         if (scan_direct_ && scan_source_ != nullptr && !scan_source_->evicted) {
             flush_pending_copy(c, scan_source_);
-            if (fxaa_ready_ && host::nx::debug_state().fxaa.load(std::memory_order_relaxed)) {
-                struct FxaaParams {
+            const bool want_gsr1 =
+                gsr1_ready_ && host::nx::debug_state().gsr1.load(std::memory_order_relaxed) &&
+                (scan_src_rect_.width < kScreenWidth || scan_src_rect_.height < kScreenHeight);
+            const bool want_fxaa =
+                !want_gsr1 && fxaa_ready_ && host::nx::debug_state().fxaa.load(std::memory_order_relaxed);
+            if (want_gsr1 || want_fxaa) {
+                struct PresentParams {
                     float inv_src_x, inv_src_y, inv_dst_x, inv_dst_y;
                     float rect_x, rect_y, rect_w, rect_h;
+                    float src_w, src_h, pad0, pad1;
                 } params{
                     1.0f / static_cast<float>(scan_source_->img_w),
                     1.0f / static_cast<float>(scan_source_->img_h),
@@ -6012,6 +6023,10 @@ void DkRenderer::present(bool check) {
                     static_cast<float>(scan_src_rect_.y) / static_cast<float>(scan_source_->img_h),
                     static_cast<float>(scan_src_rect_.width) / static_cast<float>(scan_source_->img_w),
                     static_cast<float>(scan_src_rect_.height) / static_cast<float>(scan_source_->img_h),
+                    static_cast<float>(scan_source_->img_w),
+                    static_cast<float>(scan_source_->img_h),
+                    0.0f,
+                    0.0f,
                 };
                 DkGpuAddr params_gpu = 0;
                 if (uint8_t* p = arena(sizeof params, DK_UNIFORM_BUF_ALIGNMENT, params_gpu)) {
@@ -6050,7 +6065,7 @@ void DkRenderer::present(bool check) {
                     ds.depthTestEnable = false;
                     ds.depthWriteEnable = false;
                     dkCmdBufBindDepthStencilState(c, &ds);
-                    const DkShader* stages[2] = {&st_tri_vs_, &fxaa_fs_};
+                    const DkShader* stages[2] = {&st_tri_vs_, want_gsr1 ? &gsr1_fs_ : &fxaa_fs_};
                     dkCmdBufBindShaders(c, DkStageFlag_GraphicsMask, stages, 2);
                     const DkResHandle tex_h = dkMakeTextureHandle(scan_source_->fxaa_descriptor, fxaa_sampler_);
                     dkCmdBufBindTextures(c, DkStage_Fragment, 0, &tex_h, 1);

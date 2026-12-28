@@ -441,11 +441,11 @@ struct FsCache {
     std::mutex mutex;
     uint64_t budget = [] {
         const char* v = std::getenv("TTT2_NX_FS_CACHE");
-        return (v ? std::strtoull(v, nullptr, 10) : 64ull) << 20;
+        return (v ? std::strtoull(v, nullptr, 10) : 128ull) << 20;
     }();
     uint64_t max_entry = [] {
         const char* v = std::getenv("TTT2_NX_FS_CACHE_MAX_ENTRY_KB");
-        if (!v || !*v) return 4ull << 20; // default 4 MiB: protect hot menu/UI entries from huge stage reads
+        if (!v || !*v) return 16ull << 20; // default 16 MiB: keeps data028 (12.1 MiB) and data007 (5.4 MiB) cached
         const uint64_t kb = std::strtoull(v, nullptr, 10);
         return kb == 0 ? (16ull << 20) : (kb << 10);
     }();

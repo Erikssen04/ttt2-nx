@@ -103,7 +103,7 @@ add_library(cafe_runtime OBJECT
     runtime/src/gx2/surface.cpp runtime/src/gx2/texture.cpp
     runtime/src/title/framedata.cpp runtime/src/title/gauge.cpp runtime/src/title/input_delay.cpp
     runtime/src/title/controllers.cpp runtime/src/title/practice.cpp runtime/src/title/presentation.cpp
-    runtime/src/title/roster.cpp runtime/src/title/solo_ghost.cpp runtime/src/title/warp.cpp
+    runtime/src/title/roster.cpp runtime/src/title/skinning_wait.cpp runtime/src/title/solo_ghost.cpp runtime/src/title/warp.cpp
     runtime/src/title/video_clock.cpp runtime/src/title/video_hevc.cpp runtime/src/title/hevc_movies.cpp
     runtime/src/title/audio_tweaks.cpp
     runtime/src/title/nx_hot_funcs.cpp

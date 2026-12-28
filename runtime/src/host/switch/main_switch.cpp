@@ -715,7 +715,7 @@ std::string sanitize_player_name(const std::string &raw) {
   return out;
 }
 
-void init_player_profile() {
+bool init_player_profile() {
   const char *mode_env = std::getenv("TTT2_NX_PLAYER_NAME_MODE");
   const std::string mode = mode_env ? lowered(mode_env) : "auto";
   if (mode == "manual") {
@@ -727,13 +727,13 @@ void init_player_profile() {
     } else {
       std::fprintf(stderr, "ttt2: nx: player profile: manual mode with empty PlayerUsername, keeping default\n");
     }
-    return;
+    return true;
   }
 
   Result rc = accountInitialize(AccountServiceType_Application);
   if (R_FAILED(rc)) {
     std::fprintf(stderr, "ttt2: nx: player profile: accountInitialize failed 0x%X, keeping default\n", rc);
-    return;
+    return true;
   }
   const char *source = "none";
   AccountUid uid{};
@@ -741,16 +741,20 @@ void init_player_profile() {
   if (R_SUCCEEDED(rc) && accountUidIsValid(&uid)) {
     source = "preselected";
   } else {
-    // Require the player to pick a Switch user profile: pressing B re-opens the selector.
-    while (!accountUidIsValid(&uid) && appletMainLoop()) {
-      PselUserSelectionSettings psel{};
-      Result psel_rc = pselShowUserSelector(&uid, &psel);
-      if (R_SUCCEEDED(psel_rc) && accountUidIsValid(&uid)) {
-        source = "selector";
-        break;
-      }
-      std::fprintf(stderr, "ttt2: nx: player profile: selector cancelled/failed (rc=0x%X), prompting again\n", psel_rc);
-      svcSleepThread(100'000'000ULL);
+    if (!appletMainLoop()) {
+      std::fprintf(stderr, "ttt2: nx: player profile: applet closing before selector, exiting cleanly\n");
+      accountExit();
+      return false;
+    }
+    std::fflush(stderr);
+    PselUserSelectionSettings psel{};
+    Result psel_rc = pselShowUserSelector(&uid, &psel);
+    if (R_SUCCEEDED(psel_rc) && accountUidIsValid(&uid) && appletMainLoop()) {
+      source = "selector";
+    } else {
+      std::fprintf(stderr, "ttt2: nx: player profile: selector cancelled/failed (rc=0x%X), exiting cleanly\n", psel_rc);
+      accountExit();
+      return false;
     }
   }
 
@@ -774,6 +778,7 @@ void init_player_profile() {
   } else {
     std::fprintf(stderr, "ttt2: nx: player profile: no usable nickname (%s), keeping default\n", source);
   }
+  return true;
 }
 
 } // namespace
@@ -785,7 +790,7 @@ int main(int, char **) {
   host::nx::debug_menu_init();
   std::fputs(dev_report().c_str(), stderr);
   init_system_language();
-  init_player_profile();
+  if (!init_player_profile()) quit(0);
   host::nx::ensure_forwarder_npdm();
   host::nx::log_core_setup();
   // P2: official Horizon handheld GPU boost (460.8 MHz GPU / 1331.2 MHz RAM
